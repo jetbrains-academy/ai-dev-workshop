@@ -432,7 +432,8 @@ and it ends at a tool, `save_review`. The rules are in
    ends with the `review-package` command and the commit recorded at approval.
 3. The package's result ends with the repo-relative diff to `read`. Where the project config lists
    `implementation` files, that is a second file the extension writes beside the package: the same range for
-   those files only. A commit can carry files that are no part of the work. In a PyCharm session on 2026-11-28
+   those files only, and the result names only that file (with the package named first, 1 of 4 runs read it
+   instead). A commit can carry files that are no part of the work. In a PyCharm session on 2026-11-28
    one swept in the staged deletion of two documents, 1,017 lines, and the package came to 70KB where 5KB is
    usual. A read that
    Pi cuts off (2,000 lines, 50KB or the call's `limit`) is answered with the

@@ -1320,7 +1320,11 @@ test("the review reads a diff of the project's implementation files only", async
     git(cwd, "-c", "user.email=t@localhost", "-c", "user.name=T", "commit", "-q", "-m", "implementation");
   } });
   const said = run.packaged.content[0].text;
-  const scoped = run.diff.replace(/\.diff$/, ".implementation.diff");
+  // The result names only the file to read. With the package named first, 1 of 4 runs read that one instead.
+  const scoped = run.diff;
+  assert.match(scoped, /\.implementation\.diff$/);
+  assert.match(said, new RegExp(`^wrote ${scoped.replaceAll(".", "\\.")}: 1 commit\\(s\\), \\d+ bytes$`, "m"));
+  assert.equal(said.split(".diff").length - 1, 2, "no other diff is named");
   assert.ok(said.trimEnd().endsWith(`Next: \`read\` \`${scoped}\`.`), said);
   const body = await readFile(path.join(run.cwd, scoped), "utf8");
   assert.match(body, /^# Review package: \S+\.\.HEAD\n/);
@@ -1328,7 +1332,7 @@ test("the review reads a diff of the project's implementation files only", async
   assert.doesNotMatch(body, /a long document|notes\.md/);
   assert.match(body, /## Commits\n[0-9a-f]+ implementation\n/);
   assert.ok(body.length < 1500, "the documents are not in it");
-  const whole = await readFile(path.join(run.cwd, run.diff), "utf8");
+  const whole = await readFile(path.join(run.cwd, scoped.replace(".implementation.diff", ".diff")), "utf8");
   assert.match(whole, /a long document/, "the package itself is untouched");
   await readResult(run, { path: scoped }, body);
   assert.match((await saveReview(run)).content[0].text, /^Final review: ready with fixes at /);

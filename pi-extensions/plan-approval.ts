@@ -712,7 +712,8 @@ export default async function planApproval(pi: ExtensionAPI) {
           const head = tip && gitOutput(ctx.cwd, "rev-parse", "--verify", "--quiet", `${tip}^{commit}`);
           const scoped = implementationDiff(ctx.cwd, diff, projectConfig(ctx.cwd).implementation);
           next = { ...state, review: { ...kept, diff: scoped ?? diff, ...(head ? { head } : {}) } };
-          return `wrote ${diff}: ${stats}\n${nextReviewLine(ctx, next)}`;
+          // Only the file to read is named: with the package named first, 1 of 4 runs read that one instead.
+          return `wrote ${scoped ?? diff}: ${stats}\n${nextReviewLine(ctx, next)}`;
         });
         return { ...part, text };
       });
