@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { extendRead, gateStep, reviewStep, stepLine, type ReviewFacts, type ReviewRecord } from "./final-review.ts";
 import { FIX_FIRST, planWarnings } from "./frozen-pytest-plans.ts";
 import { matchPrompt, projectConfig, uncommittedImplementation } from "./project-config.ts";
 
@@ -139,9 +140,11 @@ export function planNote(plan: string, tasks: PlanTask[], progress: PlanProgress
 type PlanState = { phase?: number } & (
   | { status: "design" }
   | { status: "planning"; previousPlans: Record<string, string>; repairNudged?: boolean }
+  // `review` is set once the last task is recorded with a passing suite: the final review is open.
   | { status: "approved"; plan?: string; progress?: PlanProgress; head?: string; staleLedger?: number[];
-      approvedAt?: number }
+      approvedAt?: number; review?: ReviewRecord }
   | { status: "finished" });
+type ApprovedState = Extract<PlanState, { status: "approved" }>;
 
 const unlocked = (state: PlanState) => state.status === "approved" || state.status === "finished";
 
@@ -254,17 +257,12 @@ function repoRelativePath(cwd: string, file: string): string | undefined {
     .find((path) => path && !isAbsolute(path) && path.split(sep)[0] !== "..");
 }
 
-function finalReviewInstructions(cwd: string, plan: string, base: string | undefined, skill: string | undefined): string {
-  if (!base || !skill) return FINAL_REVIEW_HANDOFF;
-  const skills = dirname(dirname(skill));
-  const script = join(skills, "subagent-driven-development", "scripts", "review-package");
-  const reviewerFile = join(skills, "requesting-code-review", "code-reviewer.md");
-  const reviewer = repoRelativePath(cwd, reviewerFile) ?? reviewerFile;
+/** The review-package call for the plan's whole range; none without an approval commit or the skill's path. */
+function reviewCommand(plan: string, base: string | undefined, skill: string | undefined): string | undefined {
+  if (!base || !skill) return;
+  const script = join(dirname(dirname(skill)), "subagent-driven-development", "scripts", "review-package");
   const quote = (arg: string) => "'" + arg.replaceAll("'", "'\"'\"'") + "'";
-  return `For the final review, run \`${quote(script)} ${quote(plan)} ${base} HEAD\` from the project root. ` +
-    `Use \`read\` on \`${reviewer}\` and the repo-relative diff path in the command result. ` +
-    "Include any uncommitted implementation changes in the review. " +
-    FINAL_REVIEW_HANDOFF;
+  return `${quote(script)} ${quote(plan)} ${base} HEAD`;
 }
 
 export function compactionSummary(plan: string, note: string | undefined, status: string,
@@ -274,7 +272,7 @@ export function compactionSummary(plan: string, note: string | undefined, status
   return [
     `Summary written by the ${phase === undefined ? "" : `Phase ${phase} `}plan guard from its own records (no model summary).`,
     `The user approved the plan ${plan}; you are executing it with the executing-plans skill, one task at a time.`,
-    note ?? `Every task in the plan is recorded. Run the full test suite and commit anything left. ${review}`,
+    note ?? `Every task in the plan is recorded. ${review}`,
     `Uncommitted changes: ${status.trim() ? status.trim().split("\n").join("; ") : "none"}.`,
     `Files read: ${fileOps.read.size ? [...fileOps.read].sort().join(", ") : "none"}.`,
     `Files changed: ${changed.length ? changed.join(", ") : "none"}.`,
@@ -516,8 +514,47 @@ export default async function planApproval(pi: ExtensionAPI) {
 
   // Track executing-plans' own scripts from their results: a printed brief and base start a task, a
   // printed ledger line records it. Kept in session entries, since the workspace can be deleted.
+  // What the review step lines are built from. The package holds commits only, so uncommitted implementation
+  // files come first; a package counts for the HEAD it was built at and while its diff is on disk.
+  const reviewFacts = (ctx: ExtensionContext, state: ApprovedState): ReviewFacts => ({
+    uncommitted: uncommittedImplementation(ctx.cwd, projectConfig(ctx.cwd).implementation),
+    head: gitOutput(ctx.cwd, "rev-parse", "HEAD"),
+    diffExists: !!state.review?.diff && !!statIfPresent(join(ctx.cwd, state.review.diff)),
+    command: state.plan ? reviewCommand(state.plan, state.head, executingPlans) : undefined,
+  });
+  // The one review step that is next, as the compaction summary gives it.
+  const finalReviewInstructions = (ctx: ExtensionContext, state: ApprovedState) => {
+    const facts = reviewFacts(ctx, state);
+    return stepLine(reviewStep(state.review ?? {}, facts), facts, FINAL_REVIEW_HANDOFF);
+  };
+  // After a step's own result: what still stands before a verdict, whether or not one was saved earlier.
+  const nextReviewLine = (ctx: ExtensionContext, state: ApprovedState) => {
+    const facts = reviewFacts(ctx, state);
+    return stepLine(gateStep(state.review ?? {}, facts), facts, FINAL_REVIEW_HANDOFF);
+  };
+
   pi.on("tool_result", (event, ctx) => {
     const state = stateFor(ctx);
+    // A read of the review package's diff counts as far as it went. Mellum often rebuilds an absolute path, so
+    // the path is compared repo-relative. A diff that is gone (the workspace was deleted) reopens the package step.
+    if (state?.status === "approved" && state.review?.diff && event.toolName === "read" &&
+      typeof event.input.path === "string" && repoRelativePath(ctx.cwd, event.input.path) === state.review.diff) {
+      const { read: _read, ...kept } = state.review;
+      let review: ReviewRecord;
+      if (!event.isError) {
+        const offset = (event.input as { offset?: unknown }).offset;
+        const text = event.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
+        review = { ...kept, read: extendRead(state.review.read, typeof offset === "number" ? offset : undefined,
+          text, event.toolCallId) };
+      } else if (!statIfPresent(join(ctx.cwd, state.review.diff))) {
+        const { diff: _diff, head: _head, ...rest } = kept;
+        review = rest;
+      } else return;
+      const next = { ...state, review };
+      pi.appendEntry<PlanState>(ENTRY, next);
+      if (review.saved) return;
+      return { content: [...event.content, { type: "text", text: nextReviewLine(ctx, next) }] };
+    }
     if (event.isError) return;
     if (event.toolName === "read" && typeof event.input.path === "string") {
       const file = resolve(ctx.cwd, event.input.path);
@@ -539,14 +576,28 @@ export default async function planApproval(pi: ExtensionAPI) {
     const command = (event.input as { command?: unknown }).command;
     if (typeof command !== "string") return;
     if (/(?:^|\/)review-package['"]?(?:\s|$)/.test(command)) {
-      return { content: event.content.map((part) => {
+      let next: ApprovedState | undefined;
+      const content = event.content.map((part) => {
         if (part.type !== "text") return part;
         const text = part.text.replace(/^wrote (.+\.diff): (\d+ commit\(s\), \d+ bytes)$/m, (line, file, stats) => {
           const diff = repoRelativePath(ctx.cwd, file);
-          return diff ? `wrote ${diff}: ${stats}\nUse \`read\` with the repo-relative path \`${diff}\`.` : line;
+          if (!diff) return line;
+          // Before the last task is recorded the review is not open: give the path and track nothing.
+          if (!state.review) return `wrote ${diff}: ${stats}\nUse \`read\` with the repo-relative path \`${diff}\`.`;
+          // A new package starts the read again, and counts for the commit it was built at.
+          const { read: _read, ...kept } = state.review;
+          next = { ...state, review: { ...kept, diff, head: gitOutput(ctx.cwd, "rev-parse", "HEAD") } };
+          return `wrote ${diff}: ${stats}\n${nextReviewLine(ctx, next)}`;
         });
         return { ...part, text };
-      }) };
+      });
+      if (next) pi.appendEntry<PlanState>(ENTRY, next);
+      return { content };
+    }
+    // 2026-11-28: one run of 25 saw the commit sentence, ran review-package instead, and the phase was not marked
+    // done. The review command is given only once nothing is left to commit.
+    if (state.review && !state.review.saved && /\bgit\s+(?:-[cC]\s+\S+\s+)*commit\b/.test(command)) {
+      return { content: [...event.content, { type: "text", text: nextReviewLine(ctx, state) }] };
     }
     // The plan path may be quoted; the scripts take it either way.
     const script = command.match(/executing-plans\/scripts\/(task-start|task-done)\s+["']?([^\s"']+)["']?\s+(\d+)\b/);
@@ -571,14 +622,12 @@ export default async function planApproval(pi: ExtensionAPI) {
     if (script[1] === "task-done") {
       const tasks = planTasks(readFileSync(join(ctx.cwd, state.plan), "utf8"));
       if (tasks.length && tasks.every((task) => progress.recorded.includes(task.number)) && suitePasses(ctx.cwd)) {
-        const review = finalReviewInstructions(ctx.cwd, state.plan, state.head, executingPlans);
         // The review package holds commits only, and the finish step leaves the phase unmarked while
-        // implementation files are uncommitted: on 2026-11-27 that happened in 3 of 6 runs.
-        const left = uncommittedImplementation(ctx.cwd, projectConfig(ctx.cwd).implementation);
-        const commit = left.length ? `Not committed yet: ${left.join(", ")}. Commit them first, with ` +
-          `\`git add ${left.join(" ")}\` and then \`git commit\`: the review reads commits, and the finish step ` +
-          "will not mark the phase done while they are uncommitted.\n" : "";
-        return { content: [...event.content, { type: "text", text: `${ALL_DONE}\n${commit}${review}` }] };
+        // implementation files are uncommitted: on 2026-11-27 that happened in 3 of 6 runs. So the first
+        // review step is the commit, when one is needed.
+        const opened = { ...state, progress, review: state.review ?? {} };
+        pi.appendEntry<PlanState>(ENTRY, opened);
+        return { content: [...event.content, { type: "text", text: `${ALL_DONE}\n${finalReviewInstructions(ctx, opened)}` }] };
       }
       const next = tasks.find((task) => !progress.recorded.includes(task.number));
       if (next) {
@@ -615,8 +664,10 @@ export default async function planApproval(pi: ExtensionAPI) {
     const state = stateFor(ctx);
     if (state?.status !== "approved" || !state.plan) return;
     const note = currentNote(ctx, state);
+    // Until the last task's result has confirmed the suite, the summary still asks for it.
     const summary = compactionSummary(state.plan, note, gitOutput(ctx.cwd, "status", "--short") ?? "",
-      event.preparation.fileOps, state.phase, finalReviewInstructions(ctx.cwd, state.plan, state.head, executingPlans));
+      event.preparation.fileOps, state.phase,
+      (state.review ? "" : "Run the full test suite. ") + finalReviewInstructions(ctx, state));
     return { compaction: { summary, firstKeptEntryId: event.preparation.firstKeptEntryId,
       tokensBefore: event.preparation.tokensBefore } };
   });

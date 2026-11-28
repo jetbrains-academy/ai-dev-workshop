@@ -842,7 +842,10 @@ test("completion names implementation files that are not committed yet", async (
   assert.match(text, /Not committed yet: app\.py, tests\/test_resolve\.py\./);
   assert.ok(text.includes("`git add app.py tests/test_resolve.py`"), text);
   assert.match(text, /will not mark the phase done/);
-  assert.ok(text.indexOf("Not committed yet") < text.indexOf("For the final review"), "committing comes before the review");
+  // 2026-11-28: Mellum follows the last command it is given. One run of 25 saw the commit sentence, ran
+  // review-package instead, and the phase was not marked done.
+  assert.ok(text.trimEnd().endsWith("Next: commit them with `git add app.py tests/test_resolve.py` and then `git commit`."), text);
+  assert.doesNotMatch(text, /review-package/, "the review command waits for the commit");
   assert.deepEqual(errors, []);
 });
 
@@ -874,15 +877,15 @@ test("completion reports a green suite and gives Pi repo-relative final review p
   assert.doesNotMatch(completed.content[1].text, /Not committed yet/);
   const compacted = await emit(compactEvent(cwd));
   const script = path.join(skillRoot, "subagent-driven-development/scripts/review-package");
-  const reviewer = `${packageDir}/skills/requesting-code-review/code-reviewer.md`;
   const review = `'${script}' '${plan}' ${base} HEAD`;
   for (const text of [completed.content[1].text, compacted.compaction.summary]) {
-    assert.ok(text.includes(review), text);
-    assert.ok(text.includes(`\`${reviewer}\``), text);
-    assert.match(text, /report.*stop for human verification/i);
-    assert.doesNotMatch(text, /finishing-a-development-branch/);
+    // 2026-11-28: the hand-off used to name code-reviewer.md, a template for a reviewer subagent. In a PyCharm
+    // session Mellum read it seven times and the diff five, and never wrote a review.
+    assert.ok(text.includes(`Next: the final review. Run \`${review}\` from the project root.`), text);
+    assert.doesNotMatch(text, /code-reviewer\.md|finishing-a-development-branch/);
   }
-  const command = completed.content[1].text.match(/run `([^`]+)`/)?.[1];
+  assert.ok(completed.content[1].text.endsWith("from the project root."), completed.content[1].text);
+  const command = completed.content[1].text.match(/Run `([^`]+)`/)?.[1];
   assert.equal(command, review);
   const existing = path.join(cwd, ".superpowers/sdd/2026-11-25-p");
   await mkdir(existing, { recursive: true });
@@ -891,13 +894,92 @@ test("completion reports a green suite and gives Pi repo-relative final review p
   assert.match(output, /wrote .*: 1 commit\(s\)/);
   const packageResult = await result(command, output);
   const diff = `.superpowers/sdd/2026-11-25-p-plans/review-${git(cwd, "rev-parse", "--short", base)}..${git(cwd, "rev-parse", "--short", "HEAD")}.diff`;
-  assert.ok(packageResult?.content[0].text.includes(`\`${diff}\``), packageResult?.content[0].text ?? output);
+  assert.ok(packageResult?.content[0].text.trimEnd().endsWith(`Next: \`read\` \`${diff}\`.`), packageResult?.content[0].text ?? output);
   assert.match(await readFile(path.join(cwd, diff), "utf8"), /# Review package:/);
   assert.equal(await result(taskDone(2), ledgerLine(2)), undefined, "duplicate completion adds no reminder");
   assert.equal(await call("read", { path: "tests/test_phase4.py" }), undefined);
   assert.equal(await call("bash", { command: "uv run --frozen python -m pytest tests" }), undefined);
   assert.equal(await call("bash", { command: "git status" }), undefined);
   assert.deepEqual(errors, []);
+});
+
+// An approved run at the start of the final review: git, the package under .pi/git as Pi installs it, an
+// implementation commit, both tasks recorded and the review package really built. These tests do not run the
+// real task-done, so the ledger it would have written is created here.
+async function reviewRun(context) {
+  await fakeUv(context, 0);
+  const run = await approvedRun(context, { withGit: true });
+  const packageDir = ".pi/git/github.com/obra/superpowers";
+  await mkdir(path.dirname(path.join(run.cwd, packageDir)), { recursive: true });
+  await symlink(path.resolve(process.env.SUPERPOWERS_DIR), path.join(run.cwd, packageDir));
+  const baseDir = path.join(run.cwd, packageDir, "skills/executing-plans");
+  await run.start(APPROVAL, [{ ...executingSkill, baseDir, filePath: path.join(baseDir, "SKILL.md") }]);
+  run.base = git(run.cwd, "rev-parse", "HEAD");
+  git(run.cwd, "-c", "user.email=t@localhost", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "implementation");
+  await run.result(taskDone(1), ledgerLine(1));
+  run.completed = await run.result(taskDone(2), ledgerLine(2));
+  run.command = run.completed.content[1].text.match(/Run `([^`]+)`/)[1];
+  run.packaged = await run.result(run.command, execFileSync("bash", ["-c", run.command], { cwd: run.cwd, encoding: "utf8" }));
+  run.diff = run.packaged.content[0].text.match(/wrote (\S+\.diff):/)[1];
+  await writeFile(path.join(run.cwd, path.dirname(run.diff), "progress.md"), `# SDD ledger — plan: ${plan}\n`);
+  return run;
+}
+const readResult = (run, input, text, { id = "r1", isError = false } = {}) => run.runner.emitToolResult({
+  type: "tool_result", toolCallId: id, toolName: "read", input, content: [{ type: "text", text }], isError });
+
+test("a commit after the last task gives the review command, or the commit line again", async (context) => {
+  await fakeUv(context, 0);
+  const { cwd, errors, result } = await approvedRun(context, { withGit: true });
+  await writeFile(path.join(cwd, "app.py"), "app = 1\n");
+  await writeFile(path.join(cwd, "models.py"), "m = 1\n");
+  await result(taskDone(1), ledgerLine(1));
+  await result(taskDone(2), ledgerLine(2));
+  assert.equal(await result("git commit -m x", "nothing added", true), undefined, "a failed commit says nothing");
+  git(cwd, "add", "app.py");
+  git(cwd, "-c", "user.email=t@localhost", "-c", "user.name=T", "commit", "-q", "-m", "one");
+  const again = (await result("git add app.py && git commit -m one", "[main abc] one")).content.at(-1).text;
+  assert.match(again, /^Not committed yet: models\.py\./);
+  git(cwd, "add", "models.py");
+  git(cwd, "-c", "user.email=t@localhost", "-c", "user.name=T", "commit", "-q", "-m", "two");
+  const next = (await result("git commit -m two", "[main def] two")).content.at(-1).text;
+  assert.match(next, /^Next: the final review\. Run `.*review-package' .* HEAD` from the project root\.$/);
+  assert.deepEqual(errors, []);
+});
+
+test("a commit before the last task is recorded gets no review line", async (context) => {
+  const { errors, result } = await approvedRun(context, { withGit: true });
+  await result(taskDone(1), ledgerLine(1));
+  assert.equal(await result("git commit -m one", "[main abc] one"), undefined);
+  assert.deepEqual(errors, []);
+});
+
+test("reading the diff to its end leads to save_review; a short read gives the offset", async (context) => {
+  const run = await reviewRun(context);
+  const cut = "diff…\n\n[Showing lines 1-2000 of 5200. Use offset=2001 to continue.]";
+  const short = await readResult(run, { path: run.diff }, cut);
+  assert.ok(short.content.at(-1).text === `Next: \`read\` \`${run.diff}\` with \`offset\` 2001 for the rest.`);
+  // Review Focus 1: Mellum often rebuilds the absolute path.
+  const rest = await readResult(run, { path: path.join(run.cwd, run.diff), offset: 2001 }, "rest", { id: "r2" });
+  assert.match(rest.content.at(-1).text, /^Next: call `save_review`\. Check the diff against the plan/);
+  assert.equal(await readResult(run, { path: "app.py" }, "app = 1"), undefined, "other reads are left alone");
+  assert.deepEqual(run.errors, []);
+});
+
+test("a read of a diff that is gone sends Pi back to the package", async (context) => {
+  const run = await reviewRun(context);
+  await rm(path.join(run.cwd, ".superpowers"), { recursive: true, force: true });
+  const gone = await readResult(run, { path: run.diff }, "ENOENT: no such file or directory", { isError: true });
+  assert.ok(gone.content.at(-1).text.endsWith(`Run \`${run.command}\` from the project root.`), gone.content.at(-1).text);
+  assert.deepEqual(run.errors, []);
+});
+
+test("building the package again clears what was read", async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "whole diff");
+  await run.result(run.command, execFileSync("bash", ["-c", run.command], { cwd: run.cwd, encoding: "utf8" }));
+  const summary = (await run.emit(compactEvent(run.cwd))).compaction.summary;
+  assert.ok(summary.includes(`Next: \`read\` \`${run.diff}\`.`), summary);
+  assert.deepEqual(run.errors, []);
 });
 
 test("with every task recorded but a failing suite, Pi keeps working", async (context) => {
