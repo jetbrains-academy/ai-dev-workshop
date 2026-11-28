@@ -932,8 +932,14 @@ async function reviewRun(context, { suite = 0 } = {}) {
   await writeFile(path.join(run.cwd, path.dirname(run.diff), "progress.md"), `# SDD ledger — plan: ${plan}\n`);
   return run;
 }
-const readResult = (run, input, text, { id = "r1", isError = false } = {}) => run.runner.emitToolResult({
-  type: "tool_result", toolCallId: id, toolName: "read", input, content: [{ type: "text", text }], isError });
+// `seen` is the next model request, which carries the read's result to the model. Pi runs every tool call of one
+// assistant message before that, so a read and save_review can arrive as one batch.
+const readResult = async (run, input, text, { id = "r1", isError = false, seen = true } = {}) => {
+  const out = await run.runner.emitToolResult({
+    type: "tool_result", toolCallId: id, toolName: "read", input, content: [{ type: "text", text }], isError });
+  if (seen) await run.runner.emitContext([]);
+  return out;
+};
 
 test("a commit after the last task gives the review command, or the commit line again", async (context) => {
   await fakeUv(context, 0);
@@ -1203,6 +1209,67 @@ test("a later review needs the diff in the request too", async (context) => {
   const dropped = { branchEntries: [readEntry("e1", "r1"), readEntry("keep-1", "other")], firstKeptEntryId: "keep-1" };
   await run.emit(compactEvent(run.cwd, dropped));
   await assert.rejects(() => saveReview(run, { ...review, verdict: "not ready" }), /Next: `read` `/);
+  assert.deepEqual(run.errors, []);
+});
+
+// Second review findings, 2026-11-28.
+test("a package that ends behind HEAD does not count for HEAD", async (context) => {
+  const run = await reviewRun(context);
+  git(run.cwd, "-c", "user.email=t@localhost", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "newest");
+  const behind = run.command.replace(/ HEAD$/, " HEAD~1");
+  const packaged = await run.result(behind, execFileSync("bash", ["-c", behind], { cwd: run.cwd, encoding: "utf8" }));
+  // The newest commit is not in that package: the next step is the package for HEAD, not a read.
+  assert.ok(packaged.content[0].text.trimEnd().endsWith(`Run \`${run.command}\` from the project root.`), packaged.content[0].text);
+  const diff = packaged.content[0].text.match(/wrote (\S+\.diff):/)[1];
+  await readResult(run, { path: diff }, "whole diff");
+  await assert.rejects(() => saveReview(run), /Next: the final review\. Run `/);
+  assert.deepEqual(run.errors, []);
+});
+
+test("a read and save_review in one batch: the verdict waits until the model has seen the diff", async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "whole diff", { seen: false });
+  await assert.rejects(() => saveReview(run), /The diff's read has not reached you yet\. Look at its result first\. Next: call `save_review`\./);
+  await run.runner.emitContext([]);
+  assert.match((await saveReview(run)).content[0].text, /^Final review:/);
+  assert.deepEqual(run.errors, []);
+});
+
+test("a diff with a line too long for read gets no verdict, and Pi is told to say so", async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "x\n\n[Showing lines 1-11 of 40 (50.0KB limit). Use offset=12 to continue.]");
+  const notice = `[Line 12 is 52.0KB, exceeds 50.0KB limit. Use bash: sed -n '12p' ${run.diff} | head -c 51200]`;
+  const stuck = await readResult(run, { path: run.diff, offset: 12 }, notice, { id: "r2" });
+  assert.ok(stuck.content.at(-1).text.startsWith(`Line 12 of \`${run.diff}\` is too long for \`read\``), stuck.content.at(-1).text);
+  await assert.rejects(() => saveReview(run), /no verdict can be saved\. Tell the user and stop for human verification\.$/);
+  assert.deepEqual(run.errors, []);
+});
+
+test("with the approved plan gone, save_review says so and accepts nothing", async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "whole diff");
+  await rm(path.join(run.cwd, plan));
+  await assert.rejects(() => saveReview(run), new RegExp(`The approved plan ${plan.replaceAll(".", "\\.")} is missing`));
+  assert.deepEqual(run.errors, []);
+});
+
+test("with nothing committed since approval there is no diff, and the hand-off says what to do", async (context) => {
+  await fakeUv(context, 0);
+  const run = await approvedRun(context, { withGit: true });
+  await run.result(taskDone(1), ledgerLine(1));
+  const text = (await run.result(taskDone(2), ledgerLine(2))).content.at(-1).text;
+  assert.match(text, /Nothing has been committed since the plan was approved, so there is no diff to review\./);
+  assert.ok(text.endsWith("If there are none, tell the user and stop for human verification."), text);
+  await assert.rejects(() => saveReview(run), /Nothing has been committed since the plan was approved/);
+  assert.deepEqual(run.errors, []);
+});
+
+test("a reply that states another verdict does not report the saved one", async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "whole diff");
+  await saveReview(run, { ...review, verdict: "ready", findings: [] });
+  await ended(run, "The verdict is not ready.");
+  assert.equal(reviewNotes(await run.start("Anything else?")).length, 1);
   assert.deepEqual(run.errors, []);
 });
 

@@ -438,7 +438,16 @@ human verification. Do not fix the findings." Findings are reported, never
 fixed. It accepts a verdict only when every task is recorded, nothing is
 uncommitted, the package was built at the current HEAD with its diff still on
 disk, and that diff has been read to the end; each refusal names the one next
-step. It is in the tool list for the whole execution stage, so the list does
+step. Three details keep a verdict from resting on a diff Mellum has not seen.
+The package counts for the commit its range ends at (read from the package's
+first line), so one that ends behind HEAD is answered with the command for
+HEAD. A read counts only once a model request has carried its result: Pi runs
+every tool call of one assistant message before the model sees any of them, so
+a `read` and `save_review` sent together would otherwise pass. And where no
+verdict can be given at all, the step says why and tells Pi to tell the
+presenter and stop: a diff line too long for `read` to return, nothing
+committed since approval (the package script rejects an empty range), or the
+skill's scripts not found. A missing plan file is refused by name. It is in the tool list for the whole execution stage, so the list does
 not change part-way through a run.
 
 Why: until 2026-11-28 the result pointed Pi at `code-reviewer.md`, a
@@ -457,8 +466,9 @@ longer counts: the summary says to read the diff again and `save_review` refuses
 until it has been. In 6 of 23 reviews on 2026-11-28 a compaction restarted the
 whole review, about 140 seconds each.
 
-A saved review counts as reported when a run ends normally with the verdict in
-its last reply. Until then it opens the next run as a note, so a review whose
+A saved review counts as reported when a run ends normally and its last reply
+states that verdict: `ready` inside "already", "not ready" or "ready with fixes"
+does not count for `ready`. Until then it opens the next run as a note, so a review whose
 turn was interrupted still reaches the presenter; a compaction during a later
 request then says to include it and carry on, not to stop. The review is not
 redone after a later fix: the stored verdict keeps naming the commit it

@@ -3,8 +3,8 @@ import { createHash } from "node:crypto";
 import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { REPORT, SAVE_REVIEW, UNREPORTED, VERDICTS, adaptFinalReview, extendRead, gateStep, ledgerLines, normalVerdict, reviewStep, reviewText,
-  readDropped, savedReview, stepLine, type BranchEntry, type ReviewFacts, type ReviewRecord } from "./final-review.ts";
+import { REPORT, SAVE_LINE, SAVE_REVIEW, UNREPORTED, VERDICTS, adaptFinalReview, extendRead, gateStep, ledgerLines,
+  normalVerdict, readDropped, replyGives, reviewStep, reviewText, savedReview, stepLine, type BranchEntry, type ReviewFacts, type ReviewRecord } from "./final-review.ts";
 import { FIX_FIRST, planWarnings } from "./frozen-pytest-plans.ts";
 import { matchPrompt, projectConfig, uncommittedImplementation } from "./project-config.ts";
 
@@ -478,7 +478,9 @@ export default async function planApproval(pi: ExtensionAPI) {
       if (state?.status !== "approved" || !state.plan) {
         throw new Error(SAVE_REVIEW + " is available only while a plan is being executed.");
       }
-      const { left } = taskLeft(ctx, state);
+      const { left, missing } = taskLeft(ctx, state);
+      // Without the plan its tasks cannot be checked, and review-package needs the file too.
+      if (missing) throw new Error(`The approved plan ${state.plan} is missing. Restore it, then call \`${SAVE_REVIEW}\` again.`);
       if (left) {
         throw new Error("The plan still has a task to record. " + nextTaskLine(state.plan, left,
           state.progress?.started[left.number], scriptsDir(), { test: taskTest(ctx.cwd) }));
@@ -489,6 +491,11 @@ export default async function planApproval(pi: ExtensionAPI) {
       const facts = reviewFacts(ctx, state);
       const step = gateStep(record, facts);
       if (step.kind !== "save") throw new Error(stepLine(step, facts, FINAL_REVIEW_HANDOFF));
+      // Pi runs every tool call of one assistant message before the model sees a result, so a read and this
+      // call can arrive together. The verdict waits for a request that carried the read.
+      if (record.read && !record.read.sent) {
+        throw new Error(`The diff's read has not reached you yet. Look at its result first. ${SAVE_LINE}`);
+      }
       const saved = savedReview(accepted, summary, findings, facts.command ? record.head : undefined);
       const file = ledgerFile(ctx.cwd, state.plan);
       if (file) {
@@ -586,8 +593,8 @@ export default async function planApproval(pi: ExtensionAPI) {
   // Track executing-plans' own scripts from their results: a printed brief and base start a task, a
   // printed ledger line records it. Kept in session entries, since the workspace can be deleted.
   // The plan's tasks and the first with no record yet, from this session's results or the plan's ledger.
-  const taskLeft = (ctx: ExtensionContext, state: ApprovedState): { tasks: PlanTask[]; left?: PlanTask } => {
-    if (!state.plan || !statIfPresent(join(ctx.cwd, state.plan))) return { tasks: [] };
+  const taskLeft = (ctx: ExtensionContext, state: ApprovedState): { tasks: PlanTask[]; left?: PlanTask; missing?: boolean } => {
+    if (!state.plan || !statIfPresent(join(ctx.cwd, state.plan))) return { tasks: [], missing: true };
     const recorded = state.progress?.recorded ?? [];
     const ledger = readLedger(ctx.cwd, state.plan).filter((n) => !(state.staleLedger ?? []).includes(n));
     const tasks = planTasks(readFileSync(join(ctx.cwd, state.plan), "utf8"));
@@ -598,6 +605,7 @@ export default async function planApproval(pi: ExtensionAPI) {
   const reviewFacts = (ctx: ExtensionContext, state: ApprovedState): ReviewFacts => ({
     uncommitted: uncommittedImplementation(ctx.cwd, projectConfig(ctx.cwd).implementation),
     head: gitOutput(ctx.cwd, "rev-parse", "HEAD"),
+    base: state.head,
     diffExists: !!state.review?.diff && !!statIfPresent(join(ctx.cwd, state.review.diff)),
     command: state.plan ? reviewCommand(state.plan, state.head, executingPlans) : undefined,
   });
@@ -664,11 +672,15 @@ export default async function planApproval(pi: ExtensionAPI) {
           // The last task's result opens the review, but only when the guard saw it and the suite passed then.
           // Once every task is recorded the package opens it too; otherwise save_review would ask for a package
           // that is never recorded. Before that: give the path and track nothing.
-          const open = state.review ?? (taskLeft(ctx, state).left ? undefined : {});
+          const tasks = state.review ? undefined : taskLeft(ctx, state);
+          const open = state.review ?? (tasks?.left || tasks?.missing ? undefined : {});
           if (!open) return `wrote ${diff}: ${stats}\nUse \`read\` with the repo-relative path \`${diff}\`.`;
-          // A new package starts the read again, and counts for the commit it was built at.
-          const { read: _read, ...kept } = open;
-          next = { ...state, review: { ...kept, diff, head: gitOutput(ctx.cwd, "rev-parse", "HEAD") } };
+          // A new package starts the read again. It counts for the commit its range ends at, which the package
+          // names on its first line; a package that ends behind HEAD leaves the newest changes unreviewed.
+          const { read: _read, head: _head, ...kept } = open;
+          const tip = readFileSync(join(ctx.cwd, diff), "utf8").split("\n", 1)[0].match(/^# Review package: \S+?\.\.(\S+)$/)?.[1];
+          const head = tip && gitOutput(ctx.cwd, "rev-parse", "--verify", "--quiet", `${tip}^{commit}`);
+          next = { ...state, review: { ...kept, diff, ...(head ? { head } : {}) } };
           return `wrote ${diff}: ${stats}\n${nextReviewLine(ctx, next)}`;
         });
         return { ...part, text };
@@ -679,8 +691,8 @@ export default async function planApproval(pi: ExtensionAPI) {
     // 2026-11-28: one run of 25 saw the commit sentence, ran review-package instead, and the phase was not marked
     // done. The review command is given only once nothing is left to commit.
     if (!state.review?.saved && /\bgit\s+(?:-[cC]\s+\S+\s+)*commit\b/.test(command)) {
-      const { tasks, left } = state.review ? { tasks: [], left: undefined } : taskLeft(ctx, state);
-      if (state.review || (tasks.length && !left)) {
+      const { tasks, left, missing } = state.review ? { tasks: [], left: undefined, missing: false } : taskLeft(ctx, state);
+      if (state.review || (tasks.length && !left && !missing)) {
         return { content: [...event.content, { type: "text", text: nextReviewLine(ctx, state) }] };
       }
     }
@@ -735,9 +747,9 @@ export default async function planApproval(pi: ExtensionAPI) {
     if (state?.status !== "approved" || !state.review?.saved || state.review.reported) return;
     const last = event.messages.findLast((message) => message.role === "assistant");
     if (last?.role !== "assistant" || last.stopReason !== "stop") return;
-    const reply = last.content.map((part) => (part.type === "text" ? part.text : "")).join("\n").toLowerCase();
-    // As a word: "ready" is also inside "already".
-    if (!new RegExp(`(?<![a-z])${state.review.saved.verdict}(?![a-z])`).test(reply)) return;
+    const reply = last.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+    // The reply must state this verdict: "ready" is also inside "already" and inside the other two verdicts.
+    if (!replyGives(reply, state.review.saved.verdict)) return;
     pi.appendEntry<PlanState>(ENTRY, { ...state, review: { ...state.review, reported: true } });
   });
 
@@ -787,6 +799,10 @@ export default async function planApproval(pi: ExtensionAPI) {
   // each time within a few thousand tokens of fitting; they get the same stubs.
   pi.on("context", (event, ctx) => {
     const state = stateFor(ctx);
+    // This request carries whatever was read of the review diff; from here a verdict can rest on it.
+    if (state?.status === "approved" && state.review?.read && !state.review.read.sent) {
+      pi.appendEntry<PlanState>(ENTRY, { ...state, review: { ...state.review, read: { ...state.review.read, sent: true } } });
+    }
     let messages: ContextMessage[] | undefined;
     for (const skill of knownSkills()) {
       messages = projectSkill(messages ?? event.messages, skill.name, skill.file, skill.adapt) ?? messages;

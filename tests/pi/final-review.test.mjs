@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { REPORT, SAVE_LINE, UNREPORTED, adaptFinalReview, extendRead, gateStep, ledgerLines, normalVerdict, readDropped, reviewStep, reviewText,
+import { REPORT, SAVE_LINE, UNREPORTED, adaptFinalReview, extendRead, gateStep, ledgerLines, normalVerdict, readDropped, replyGives, reviewStep, reviewText,
   stepLine } from "../../pi-extensions/final-review.ts";
 
 const command = "'/s/review-package' 'docs/p.md' abc HEAD";
@@ -122,4 +122,48 @@ test("each part of the adaptation is skipped when its text is not found", () => 
   assert.match(adaptFinalReview(noTable, "R"), /^## Final Review\n[^]*save_review[^]*\n## Common Rationalizations\nrows\n$/);
   const noEnd = "## Final Review\nold\n";
   assert.equal(adaptFinalReview(noEnd, "R"), noEnd, "no closing heading: the section is left alone");
+});
+
+// Second review, 2026-11-28: ways a verdict got through, or got stuck, without the diff having been read.
+test("where no verdict can be given the step says why and what to do, and is not a save", () => {
+  const blocked = (record, over) => {
+    const f = facts({ base: "h0", ...over });
+    const step = gateStep(record, f);
+    assert.equal(step.kind, "blocked", JSON.stringify(step));
+    return stepLine(step, f, "FALLBACK.");
+  };
+  // The skill's scripts are not known, but there is an approval commit: a diff exists and cannot be packaged.
+  assert.equal(blocked({}, { command: undefined }), "No review package can be built: the executing-plans skill's " +
+    "scripts were not found. Tell the user and stop for human verification.");
+  // HEAD is still the approval commit: review-package rejects an empty range.
+  assert.equal(blocked({}, { head: "h0" }), "Nothing has been committed since the plan was approved, so there is no " +
+    `diff to review. If the plan's changes are not committed yet, commit them and then run \`${command}\`. If there ` +
+    "are none, tell the user and stop for human verification.");
+  // A line longer than Pi's read can return: the diff cannot be read whole.
+  assert.equal(blocked({ diff: "w/r.diff", head: "h1", read: { through: 11, done: false, calls: ["r1"], tooLong: 12 } }, {}),
+    "Line 12 of `w/r.diff` is too long for `read`, so the diff cannot be read whole and no verdict can be saved. " +
+    "Tell the user and stop for human verification.");
+  assert.deepEqual(gateStep({}, facts({ command: undefined, head: undefined, base: undefined })), { kind: "save" },
+    "no approval commit at all: nothing to package");
+});
+
+test("a line too long for read is not read, and stops the count there", () => {
+  const notice = "[Line 12 is 52.0KB, exceeds 50.0KB limit. Use bash: sed -n '12p' w/r.diff | head -c 51200]";
+  const first = { through: 11, done: false, calls: ["r1"], sent: true };
+  assert.deepEqual(extendRead(first, 12, notice, "r2"), { through: 11, done: false, calls: ["r1"], tooLong: 12 });
+  assert.deepEqual(extendRead(undefined, undefined, notice.replace("12", "1"), "r1"), { through: 0, done: false, calls: [], tooLong: 1 });
+});
+
+test("a new read has not been sent to the model yet", () => {
+  assert.equal(extendRead({ through: 2000, done: false, calls: ["r1"], sent: true }, 2001, "rest", "r2").sent, undefined);
+});
+
+test("a reply gives the verdict only when it states that verdict and not another", () => {
+  assert.equal(replyGives("Final review: Ready. No findings.", "ready"), true);
+  assert.equal(replyGives("I have already committed the docs.", "ready"), false);
+  assert.equal(replyGives("The verdict is not ready.", "ready"), false);
+  assert.equal(replyGives("Verdict: ready with fixes (one finding).", "ready"), false);
+  assert.equal(replyGives("Verdict: ready with\nfixes (one finding).", "ready with fixes"), true);
+  assert.equal(replyGives("The verdict is NOT READY: the route is missing.", "not ready"), true);
+  assert.equal(replyGives("Not ready yet, but ready with fixes after one change.", "ready with fixes"), true);
 });

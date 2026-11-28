@@ -11,15 +11,18 @@ export type Verdict = (typeof VERDICTS)[number];
 
 /** `head` is the commit the review covers; absent where the project has no commits to name. */
 export interface SavedReview { verdict: Verdict; summary: string; findings: string[]; head?: string }
-/** `through` is the last line read without a gap; `calls` are the reads that got there. */
-export interface ReadProgress { through: number; done: boolean; calls: string[] }
+/** `through` is the last line read without a gap; `calls` are the reads that got there. `sent` is set once a
+ * model request has carried those reads: Pi runs a whole batch of tool calls before the model sees any result.
+ * `tooLong` is a line Pi's read cannot return. */
+export interface ReadProgress { through: number; done: boolean; calls: string[]; sent?: boolean; tooLong?: number }
 export interface ReviewRecord { diff?: string; head?: string; read?: ReadProgress; saved?: SavedReview;
   reported?: boolean; prompted?: boolean }
-/** `command` is the review-package call; undefined when no approval commit or skill path is known. */
-export interface ReviewFacts { uncommitted: string[]; head?: string; diffExists: boolean; command?: string }
+/** `command` is the review-package call; undefined when no approval commit or skill path is known. `base` is the
+ * approval commit, `head` the current one. */
+export interface ReviewFacts { uncommitted: string[]; head?: string; base?: string; diffExists: boolean; command?: string }
 export type ReviewStep =
   | { kind: "commit"; files: string[] } | { kind: "package" } | { kind: "read"; diff: string; from: number }
-  | { kind: "save" } | { kind: "report"; review: SavedReview; prompted: boolean }
+  | { kind: "save" } | { kind: "blocked"; why: string } | { kind: "report"; review: SavedReview; prompted: boolean }
   | { kind: "done"; review: SavedReview };
 
 export const REPORT = "Report this review to the user as it stands and stop for human verification. Do not fix the " +
@@ -30,11 +33,29 @@ export const SAVE_LINE = "Next: call `save_review`. Check the diff against the p
   "missing or different, does a test exercise each new behaviour, and is there a bug you can point to by file and " +
   "line? Do not change any files.";
 
-/** What still stands between Pi and an accepted verdict; "save" when nothing does. */
+const TELL = "Tell the user and stop for human verification.";
+
+/** What still stands between Pi and an accepted verdict; "save" when nothing does. Where no verdict can be
+ * given at all the step is "blocked": it says why and what to do, so no state is a dead end and none lets a
+ * verdict through without a diff. */
 export function gateStep(record: ReviewRecord, facts: ReviewFacts): ReviewStep {
   if (facts.uncommitted.length) return { kind: "commit", files: facts.uncommitted };
-  if (!facts.command) return { kind: "save" };
+  if (!facts.command) {
+    // No approval commit: the project has no history to package, and the verdict covers the work as it stands.
+    if (!facts.base) return { kind: "save" };
+    return { kind: "blocked", why: `No review package can be built: the executing-plans skill's scripts were not found. ${TELL}` };
+  }
+  if (facts.head === facts.base) {
+    // review-package rejects an empty range.
+    return { kind: "blocked", why: "Nothing has been committed since the plan was approved, so there is no diff to " +
+      `review. If the plan's changes are not committed yet, commit them and then run \`${facts.command}\`. If there ` +
+      `are none, ${TELL[0].toLowerCase()}${TELL.slice(1)}` };
+  }
   if (!record.diff || record.head !== facts.head || !facts.diffExists) return { kind: "package" };
+  if (record.read?.tooLong) {
+    return { kind: "blocked", why: `Line ${record.read.tooLong} of \`${record.diff}\` is too long for \`read\`, so the ` +
+      `diff cannot be read whole and no verdict can be saved. ${TELL}` };
+  }
   if (!record.read?.done) return { kind: "read", diff: record.diff, from: (record.read?.through ?? 0) + 1 };
   return { kind: "save" };
 }
@@ -61,6 +82,8 @@ export function stepLine(step: ReviewStep, facts: ReviewFacts, fallback: string)
     case "read":
       return step.from > 1 ? `Next: \`read\` \`${step.diff}\` with \`offset\` ${step.from} for the rest.`
         : `Next: \`read\` \`${step.diff}\`.`;
+    case "blocked":
+      return step.why;
     case "save":
       return facts.command ? SAVE_LINE : `${fallback} Record the review with \`${SAVE_REVIEW}\`.`;
     case "report":
@@ -97,16 +120,22 @@ export function ledgerLines(review: SavedReview): string[] {
 // Pi's read ends a cut-off result with "[… Use offset=N to continue.]": at 2,000 lines, at 50KB, or at the
 // call's own limit.
 const CONTINUES = /Use offset=(\d+) to continue\.\]\s*$/;
+// A line over 50KB comes back as this notice alone, with a shell command in place of the line.
+const TOO_LONG = /^\[Line (\d+) is [^\]]*exceeds [^\]]*limit\./;
 
 /** A read counts as far as it went, and only when it starts where the last one stopped (or before).
  * `offset` is the read call's 1-based start line; `text` is the read's result text. */
 export function extendRead(read: ReadProgress | undefined, offset: number | undefined, text: string, callId: string): ReadProgress {
   const so = read ?? { through: 0, done: false, calls: [] };
   if ((offset ?? 1) > so.through + 1) return so;
+  // What this read adds has not been in a model request yet.
+  const { sent: _sent, ...seen } = so;
+  const tooLong = text.trimStart().match(TOO_LONG)?.[1];
+  if (tooLong) return { ...seen, done: false, tooLong: Number(tooLong) };
   const next = text.match(CONTINUES)?.[1];
   const calls = [...so.calls, callId];
-  if (so.done || !next) return { through: so.through, done: true, calls };
-  return { through: Math.max(so.through, Number(next) - 1), done: false, calls };
+  if (so.done || !next) return { ...seen, done: true, calls };
+  return { ...seen, through: Math.max(so.through, Number(next) - 1), done: false, calls };
 }
 
 export interface BranchEntry { id: string; type: string; message?: { role?: string; toolCallId?: string } }
@@ -153,4 +182,13 @@ export function adaptFinalReview(text: string, reportAndStop: string): string {
     out = out.split("\n").filter((line) => !FIX_ROWS.some((row) => line.startsWith(row))).join("\n");
   }
   return out;
+}
+
+/** Whether a reply states this verdict. "ready" is inside the other two verdicts and inside "already", so it
+ * counts only as a word that is not part of "not ready" or "ready with fixes". */
+export function replyGives(reply: string, verdict: Verdict): boolean {
+  const text = oneLine(reply).toLowerCase();
+  const pattern = verdict === "ready" ? /(?<![a-z])(?<!not )ready(?! with fixes)(?![a-z])/
+    : new RegExp(`(?<![a-z])${verdict}(?![a-z])`);
+  return pattern.test(text);
 }
