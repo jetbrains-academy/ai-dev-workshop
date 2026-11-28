@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { REPORT, SAVE_LINE, UNREPORTED, gateStep, ledgerLines, normalVerdict, reviewStep, reviewText,
+import { REPORT, SAVE_LINE, UNREPORTED, extendRead, gateStep, ledgerLines, normalVerdict, readDropped, reviewStep, reviewText,
   stepLine } from "../../pi-extensions/final-review.ts";
 
 const command = "'/s/review-package' 'docs/p.md' abc HEAD";
@@ -65,4 +65,27 @@ test("a verdict is matched whatever its case and spacing; anything else is not a
   assert.equal(normalVerdict("ready  With fixes"), "ready with fixes");
   assert.equal(normalVerdict("NOT READY"), "not ready");
   assert.equal(normalVerdict("yes"), undefined);
+});
+
+test("a read counts as far as it went, and only when it starts where the last one stopped", () => {
+  const cut = "x\n\n[Showing lines 1-2000 of 5200. Use offset=2001 to continue.]";
+  assert.deepEqual(extendRead(undefined, undefined, "whole diff", "r1"), { through: 0, done: true, calls: ["r1"] });
+  assert.deepEqual(extendRead(undefined, undefined, cut, "r1"), { through: 2000, done: false, calls: ["r1"] });
+  assert.deepEqual(extendRead(undefined, 1, "a\n\n[4200 more lines in file. Use offset=1001 to continue.]", "r1"),
+    { through: 1000, done: false, calls: ["r1"] });
+  const first = { through: 2000, done: false, calls: ["r1"] };
+  assert.deepEqual(extendRead(first, 2001, "rest", "r2"), { through: 2000, done: true, calls: ["r1", "r2"] });
+  assert.deepEqual(extendRead(first, 1500, "rest", "r2"), { through: 2000, done: true, calls: ["r1", "r2"] }, "overlap is fine");
+  assert.deepEqual(extendRead(first, 3000, "rest", "r2"), first, "a gap adds nothing");
+  assert.deepEqual(extendRead(undefined, 500, "rest", "r1"), { through: 0, done: false, calls: [] }, "the start was never read");
+});
+
+test("a read is dropped when its result is before the first kept entry", () => {
+  const result = (id, toolCallId) => ({ id, type: "message", message: { role: "toolResult", toolCallId } });
+  const entries = [result("e1", "r1"), { id: "e2", type: "custom" }, result("e3", "r2"), result("e4", "other")];
+  assert.equal(readDropped(entries, "e3", ["r1", "r2"]), true);
+  assert.equal(readDropped(entries, "e1", ["r1", "r2"]), false);
+  assert.equal(readDropped(entries, "e4", ["r2"]), true);
+  assert.equal(readDropped(entries, "missing", ["r1"]), false, "an unknown boundary drops nothing");
+  assert.equal(readDropped(entries, "e3", []), false);
 });

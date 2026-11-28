@@ -88,3 +88,28 @@ export function ledgerLines(review: SavedReview): string[] {
   return [`Final review: self-review (no subagent tool): ${review.verdict}${at(review)}`,
     ...review.findings.map(oneLine).filter(Boolean).map((finding) => `Final: finding (reported, not fixed): ${finding}`)];
 }
+
+// Pi's read ends a cut-off result with "[… Use offset=N to continue.]": at 2,000 lines, at 50KB, or at the
+// call's own limit.
+const CONTINUES = /Use offset=(\d+) to continue\.\]\s*$/;
+
+/** A read counts as far as it went, and only when it starts where the last one stopped (or before).
+ * `offset` is the read call's 1-based start line; `text` is the read's result text. */
+export function extendRead(read: ReadProgress | undefined, offset: number | undefined, text: string, callId: string): ReadProgress {
+  const so = read ?? { through: 0, done: false, calls: [] };
+  if ((offset ?? 1) > so.through + 1) return so;
+  const next = text.match(CONTINUES)?.[1];
+  const calls = [...so.calls, callId];
+  if (so.done || !next) return { through: so.through, done: true, calls };
+  return { through: Math.max(so.through, Number(next) - 1), done: false, calls };
+}
+
+export interface BranchEntry { id: string; type: string; message?: { role?: string; toolCallId?: string } }
+
+/** True when any of `calls` has its tool result before the first kept entry: a compaction drops those. */
+export function readDropped(entries: BranchEntry[], firstKeptEntryId: string, calls: string[]): boolean {
+  const kept = entries.findIndex((entry) => entry.id === firstKeptEntryId);
+  if (kept < 0) return false;
+  return entries.slice(0, kept).some((entry) => entry.type === "message" && entry.message?.role === "toolResult" &&
+    !!entry.message.toolCallId && calls.includes(entry.message.toolCallId));
+}
