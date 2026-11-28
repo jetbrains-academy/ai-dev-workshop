@@ -1106,6 +1106,58 @@ test("after a saved review the compaction summary carries it with the instructio
   assert.deepEqual(run.errors, []);
 });
 
+const ended = (run, text, stopReason = "stop") => run.emit({ type: "agent_end",
+  messages: [{ role: "assistant", stopReason, content: [{ type: "text", text }] }] });
+const reviewNotes = (result) => (result?.messages ?? []).filter((m) => m.customType === "review-note");
+const savedRun = async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "whole diff");
+  await saveReview(run);
+  return run;
+};
+
+test("a run that ends normally with the verdict in its reply marks the review reported", async (context) => {
+  const run = await savedRun(context);
+  await ended(run, "Final review: Ready with fixes. One finding.");
+  assert.deepEqual(reviewNotes(await run.start("Please also commit the docs.")), []);
+  const later = await summaryOf(run);
+  assert.match(later, /The final review is recorded \(`ready with fixes` at `[0-9a-f]{7}`\)\. Carry on with the user's latest request\./);
+  assert.doesNotMatch(later, /stop for human verification/);
+  assert.deepEqual(run.errors, []);
+});
+
+test("an interrupted review turn stays unreported, and the next run starts with the review", async (context) => {
+  const run = await savedRun(context);
+  await ended(run, "Final review: ready with", "aborted");
+  await run.say("Resolve must be a POST form.");
+  const notes = reviewNotes(await run.start("Resolve must be a POST form."));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].content, /^Final review: ready with fixes at [0-9a-f]{7}\n/);
+  assert.ok(notes[0].content.endsWith("This review has not reached the user. Include it in your reply, then carry " +
+    "on with the user's latest request."), notes[0].content);
+  const summary = await summaryOf(run);
+  assert.match(summary, /This review has not reached the user\./);
+  assert.doesNotMatch(summary, /stop for human verification/);
+  await ended(run, "Done. The earlier review said ready with fixes: one finding.");
+  assert.deepEqual(reviewNotes(await run.start("Thanks.")), []);
+  assert.deepEqual(run.errors, []);
+});
+
+test("a normal end whose reply leaves the verdict out does not mark it reported", async (context) => {
+  const run = await savedRun(context);
+  await ended(run, '{"verification_evidence": {"exit_code": 0}}');
+  assert.equal(reviewNotes(await run.start("Anything to report?")).length, 1);
+  assert.deepEqual(run.errors, []);
+});
+
+test("the finish prompt gets no review note", async (context) => {
+  const run = await savedRun(context);
+  await ended(run, "cut off", "aborted");
+  await run.say(FINISH);
+  assert.deepEqual(reviewNotes(await run.start(FINISH)), []);
+  assert.deepEqual(run.errors, []);
+});
+
 test("with every task recorded but a failing suite, Pi keeps working", async (context) => {
   await fakeUv(context, 1);
   const { errors, result, call } = await approvedRun(context);

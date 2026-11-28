@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { REPORT, SAVE_REVIEW, VERDICTS, extendRead, gateStep, ledgerLines, normalVerdict, reviewStep, reviewText,
+import { REPORT, SAVE_REVIEW, UNREPORTED, VERDICTS, extendRead, gateStep, ledgerLines, normalVerdict, reviewStep, reviewText,
   readDropped, savedReview, stepLine, type BranchEntry, type ReviewFacts, type ReviewRecord } from "./final-review.ts";
 import { FIX_FIRST, planWarnings } from "./frozen-pytest-plans.ts";
 import { matchPrompt, projectConfig, uncommittedImplementation } from "./project-config.ts";
@@ -258,6 +258,7 @@ function gitOutput(cwd: string, ...args: string[]): string | undefined {
 }
 
 const PLAN_NOTE = "plan-note";
+const REVIEW_NOTE = "review-note";
 
 const REPORT_AND_STOP = "Report the final review and stop for human verification";
 const FINAL_REVIEW_HANDOFF = "Complete the executing-plans final review. " + REPORT_AND_STOP +
@@ -548,6 +549,12 @@ export default async function planApproval(pi: ExtensionAPI) {
     else if (state?.status !== "approved" && tools.includes(SAVE_REVIEW)) {
       pi.setActiveTools(tools.filter((name) => name !== SAVE_REVIEW));
     }
+    // A saved review that no finished reply has carried (the turn was interrupted, or Pi replied with something
+    // else) opens the next run, so it still reaches the user.
+    if (state?.status === "approved" && state.review?.saved && !state.review.reported) {
+      if (!state.review.prompted) pi.appendEntry<PlanState>(ENTRY, { ...state, review: { ...state.review, prompted: true } });
+      return { message: { customType: REVIEW_NOTE, content: `${reviewText(state.review.saved)}\n${UNREPORTED}`, display: true } };
+    }
     if (approvalNote) {
       approvalNote = false;
       if (state?.status !== "approved" || !state.plan) return;
@@ -708,7 +715,18 @@ export default async function planApproval(pi: ExtensionAPI) {
   // Pi can compact after a run has ended; a steering message then would start a turn by itself.
   let runEnded = false;
   pi.on("agent_start", () => { runEnded = false; });
-  pi.on("agent_end", () => { runEnded = true; });
+  pi.on("agent_end", (event, ctx) => {
+    runEnded = true;
+    // A review counts as reported when a run ends normally with the verdict in its last reply. A new prompt does
+    // not mark it: the user can interrupt after save_review and before Pi has said anything.
+    const state = stateFor(ctx);
+    if (state?.status !== "approved" || !state.review?.saved || state.review.reported) return;
+    const last = event.messages.findLast((message) => message.role === "assistant");
+    if (last?.role !== "assistant" || last.stopReason !== "stop") return;
+    const reply = last.content.map((part) => (part.type === "text" ? part.text : "")).join("\n").toLowerCase();
+    if (!reply.includes(state.review.saved.verdict)) return;
+    pi.appendEntry<PlanState>(ENTRY, { ...state, review: { ...state.review, reported: true } });
+  });
 
   const currentNote = (ctx: ExtensionContext, state: PlanState) => {
     if (state.status !== "approved" || !state.plan || !statIfPresent(join(ctx.cwd, state.plan))) return;
