@@ -595,6 +595,25 @@ whose command word is `python`, `python3` or `python3.N` to
 interpreter (`uv run python`, `.venv/bin/python`) or only mention python are
 left alone.
 
+## Edits that differ only in whitespace
+
+Pi's `edit` needs the old text to match the file exactly, and its error does not show what the file has, so
+Mellum retries from the same wrong memory. Replaying the files of 61 full runs (2026-11-27 and 28) put the 191
+failed edits into kinds: 67 differed from the file only in backslashes (66 of them in one run), 49 only in
+whitespace (10 runs), 31 were calls with invalid JSON, 24 were near misses, and 9 were stale. One run sent the
+same whitespace-only edit 28 times and lost 190 seconds; a PyCharm session sent one 16 times, with one blank line
+where the file had two.
+
+[`edit-whitespace.ts`](pi-extensions/edit-whitespace.ts) gives such an edit the file's own text before it runs.
+It acts only when the old text fits the file in exactly one place once runs of whitespace are treated as equal,
+and only when the whitespace at the ends of the old text is in the file as sent, because the new text was written
+to follow those ends. The edit's result then says once that the file's own text was used. Replayed over the same
+runs, the rule would have repaired 46 of the 49. A repaired first failure means the rest of its streak never
+happens, so that is an upper count of repairs, not a prediction.
+
+Backslash differences are left alone: a backslash carries meaning that a blank line does not, and the evidence
+is one run. Invalid JSON is untouched. Not yet tried with Mellum.
+
 ## Old thinking
 
 Mellum's chat template keeps an assistant message's reasoning only after the
