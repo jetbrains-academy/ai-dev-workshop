@@ -118,3 +118,39 @@ export function readDropped(entries: BranchEntry[], firstKeptEntryId: string, ca
   return entries.slice(0, kept).some((entry) => entry.type === "message" && entry.message?.role === "toolResult" &&
     !!entry.message.toolCallId && calls.includes(entry.message.toolCallId));
 }
+
+// The pinned executing-plans skill, as far as it describes the final review. It sends Pi to a reviewer template
+// it cannot use and into a fix pass; the request gets this instead. Each part is replaced only when its text is
+// found, so a changed skill is left as it is.
+const FIX_BOX = "Re-grade, then: Critical/Important → ONE fix pass, each fix RED→GREEN + green suite; Minor → ledger";
+const CLEAN_BOX = "Final review clean: delete this plan's workspace";
+const SAVE_BOX = `${SAVE_REVIEW}: report the findings, fix nothing`;
+const FINISH_BOX = "Use superpowers:finishing-a-development-branch";
+const FIX_ROWS = ['| "The fix is obvious, no need for a failing test first"', '| "I\'ll fix the minors too while I\'m in there"'];
+
+/** `reportAndStop` is the sentence that ends the skill's work in this project. */
+export function adaptFinalReview(text: string, reportAndStop: string): string {
+  let out = text;
+  // The Final Review and Finish sections: the reviewer template, the fix pass, the lists of rulings and deferred
+  // minors, and deleting the workspace that holds the ledger.
+  const from = out.search(/^## Final Review$/m);
+  const to = out.search(/^## Common Rationalizations$/m);
+  if (from >= 0 && to > from) {
+    out = `${out.slice(0, from)}## Final Review\n\nWhen every task is recorded, each tool result names the next step: ` +
+      "commit what is left, run\n`review-package`, `read` the diff it prints, then call `" + SAVE_REVIEW +
+      "` with a verdict, a short summary and\none line per finding. Findings are reported, not fixed. " +
+      `${reportAndStop}.\n\n${out.slice(to)}`;
+  }
+  // The process diagram: the fix-pass box becomes the save, and the workspace box goes.
+  if (out.includes(`"${FIX_BOX}"`) && out.includes(`"${CLEAN_BOX}"`)) {
+    const lines = out.replaceAll(FIX_BOX, SAVE_BOX).split("\n");
+    const last = lines.findLastIndex((line) => line.includes(CLEAN_BOX));
+    lines[last] = `${lines[last].match(/^\s*/)?.[0] ?? ""}"${SAVE_BOX}" -> "${FINISH_BOX}";`;
+    out = lines.filter((line) => !line.includes(CLEAN_BOX)).join("\n");
+  }
+  // The rationalizations about fixing review findings.
+  if (FIX_ROWS.every((row) => out.includes(`\n${row}`))) {
+    out = out.split("\n").filter((line) => !FIX_ROWS.some((row) => line.startsWith(row))).join("\n");
+  }
+  return out;
+}

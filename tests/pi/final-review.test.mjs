@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { REPORT, SAVE_LINE, UNREPORTED, extendRead, gateStep, ledgerLines, normalVerdict, readDropped, reviewStep, reviewText,
+import { REPORT, SAVE_LINE, UNREPORTED, adaptFinalReview, extendRead, gateStep, ledgerLines, normalVerdict, readDropped, reviewStep, reviewText,
   stepLine } from "../../pi-extensions/final-review.ts";
 
 const command = "'/s/review-package' 'docs/p.md' abc HEAD";
@@ -88,4 +89,37 @@ test("a read is dropped when its result is before the first kept entry", () => {
   assert.equal(readDropped(entries, "e4", ["r2"]), true);
   assert.equal(readDropped(entries, "missing", ["r1"]), false, "an unknown boundary drops nothing");
   assert.equal(readDropped(entries, "e3", []), false);
+});
+
+const skillFile = `${process.env.SUPERPOWERS_DIR}/skills/executing-plans/SKILL.md`;
+const needsSkill = { skip: !process.env.SUPERPOWERS_DIR && "set SUPERPOWERS_DIR as shown in pi-extension.md" };
+test("the skill's review and finish sections, diagram boxes and fix rows give way to save_review", needsSkill, async () => {
+  const upstream = await readFile(skillFile, "utf8");
+  for (const present of ["## Final Review", "## Finish", "code-reviewer.md", "ONE fix pass",
+    "Final review clean: delete this plan's workspace", "The fix is obvious, no need for a failing test first",
+    "I'll fix the minors too while I'm in there"]) {
+    assert.ok(upstream.includes(present), `review the adaptation: the pinned skill no longer has "${present}"`);
+  }
+  const adapted = adaptFinalReview(upstream, "REPORT AND STOP");
+  for (const gone of ["code-reviewer.md", "fix pass", "delete this plan's workspace", "Deferred minors",
+    "The fix is obvious", "I'll fix the minors too", "## Finish"]) {
+    assert.ok(!adapted.includes(gone), gone);
+  }
+  assert.equal(adapted.split("## Final Review").length - 1, 1);
+  const section = adapted.slice(adapted.indexOf("## Final Review"), adapted.indexOf("## Common Rationalizations"));
+  assert.ok(section.length < 900, "one short section");
+  for (const kept of ["review-package", "`read`", "`save_review`", "reported, not fixed", "REPORT AND STOP."]) {
+    assert.ok(section.includes(kept), kept);
+  }
+  assert.match(adapted, /"Final whole-branch review \(fresh reviewer if you have one\)" -> "save_review: report the findings, fix nothing";/);
+  assert.match(adapted, /"save_review: report the findings, fix nothing" -> "Use superpowers:finishing-a-development-branch";/);
+  assert.ok(adapted.includes("## The Task Loop") && adapted.includes("| \"I remember what Task N says\""), "the rest is untouched");
+});
+
+test("each part of the adaptation is skipped when its text is not found", () => {
+  assert.equal(adaptFinalReview("# Other skill\n\ntext\n", "R"), "# Other skill\n\ntext\n");
+  const noTable = "## Final Review\nold\n## Finish\nold\n## Common Rationalizations\nrows\n";
+  assert.match(adaptFinalReview(noTable, "R"), /^## Final Review\n[^]*save_review[^]*\n## Common Rationalizations\nrows\n$/);
+  const noEnd = "## Final Review\nold\n";
+  assert.equal(adaptFinalReview(noEnd, "R"), noEnd, "no closing heading: the section is left alone");
 });

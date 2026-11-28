@@ -107,6 +107,7 @@ If Pi sends an empty reply or prints a tool call as text (`{"name": "read", ...}
 send `Continue.`
 
 After Pi reports its final review, verify the result and send the finish prompt.
+The review ends with a verdict and a list of findings; Pi reports them and does not fix them.
 The workshop extension runs the test suite with the
 [exact command in AGENTS.md](AGENTS.md#working-in-this-repo)
 and marks Phase 4 done when it passes and the implementation is committed. If it

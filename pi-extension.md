@@ -385,14 +385,8 @@ it, all got the label right. With the design kept, 25 full runs later that day
 all got the label right, 7 of them from a plan that left it out, and the review
 compacted in 6 of the 23 runs that reached one. And when `task-done`
 records the plan's last task, the guard runs the full suite; if it passes, the
-tool result confirms both checks and supplies the local reviewer path and
-`review-package` command with the commit recorded at approval. If
-implementation files are uncommitted at that point, the result names them and
-gives the `git add` command first, because the review package holds commits
-only and the finish prompt will not mark the phase done until they are
-committed: 3 of 6 runs with the finish check ended that way. Pi reviews the
-package and any uncommitted implementation changes, then reports and stops for
-human verification. The compaction summary can give Pi the same review paths.
+tool result confirms both checks and opens the final review
+([below](#the-final-review)).
 
 The tracking has known gaps. A shell command that chains `task-done` and
 `task-start` records only the first. Pi sometimes skips `task-start` or passes
@@ -414,6 +408,72 @@ check, Pi marks Phase 4 done in `specs/roadmap.md` and reports the result withou
 roadmap heading as it was. It also leaves the heading alone when the suite passes but implementation files are
 uncommitted, and lists them: the suite runs on the working tree, so on 2026-11-27 a run was marked done while the
 commit it ended on had a Resolve button posting to a route that only existed uncommitted.
+
+### The final review
+
+The review is a chain of steps, each named at the end of the result before it,
+and it ends at a tool, `save_review`. The rules are in
+[`final-review.ts`](pi-extensions/final-review.ts).
+
+1. If implementation files are uncommitted, the last task's result names them
+   and ends with the `git add` and `git commit` to run. The review command is
+   not given yet: the package holds commits only, the finish prompt will not
+   mark the phase done until they are committed (3 of 6 runs with the finish
+   check ended that way), and Mellum follows the last command it is given. In
+   one run of 25 on 2026-11-28 it saw the commit sentence, ran `review-package`
+   instead, and the phase was not marked done.
+2. With nothing left to commit, the result (of the last task, or of the commit)
+   ends with the `review-package` command and the commit recorded at approval.
+3. The package's result ends with the repo-relative diff to `read`. A read that
+   Pi cuts off (2,000 lines, 50KB or the call's `limit`) is answered with the
+   `offset` for the rest.
+4. When the diff has been read to its last line, the result says to call
+   `save_review` and gives three questions to check the diff against.
+
+`save_review` takes a verdict (`ready`, `ready with fixes`, `not ready`), a one-
+or two-sentence summary and one line per finding. It writes them to the plan's
+ledger, keeps them in the session entry with the commit they cover, and answers
+with the review and "Report this review to the user as it stands and stop for
+human verification. Do not fix the findings." Findings are reported, never
+fixed. It accepts a verdict only when every task is recorded, nothing is
+uncommitted, the package was built at the current HEAD with its diff still on
+disk, and that diff has been read to the end; each refusal names the one next
+step. It is in the tool list for the whole execution stage, so the list does
+not change part-way through a run.
+
+Why: until 2026-11-28 the result pointed Pi at `code-reviewer.md`, a
+6,400-character template addressed to a reviewer subagent that Mellum cannot
+dispatch, and nothing said what a finished review looks like. In 25 full runs
+that day the review took a quarter of execution time. In a PyCharm session it
+took 382 of 537 execution seconds: Mellum read the diff five times and the
+template seven, tried to write the review into the diff file and then the plan,
+and ended with a JSON block. An exact next command at the end of a result was
+followed 111 of 114 times, and `save_design` and `save_plan` show that Mellum
+fills in a form reliably.
+
+After a compaction the guard's summary names only the first step that is not
+done. If the compaction dropped the result of the diff's read, that read no
+longer counts: the summary says to read the diff again and `save_review` refuses
+until it has been. In 6 of 23 reviews on 2026-11-28 a compaction restarted the
+whole review, about 140 seconds each.
+
+A saved review counts as reported when a run ends normally with the verdict in
+its last reply. Until then it opens the next run as a note, so a review whose
+turn was interrupted still reaches the presenter; a compaction during a later
+request then says to include it and carry on, not to stop. The review is not
+redone after a later fix: the stored verdict keeps naming the commit it
+covered, and the finish prompt's checks cover the change.
+
+The executing-plans skill is adapted to match in the request: its "Final
+Review" and "Finish" sections become one short section naming the steps and the
+tool, the diagram's fix-pass and delete-the-workspace boxes become one
+`save_review` box, and the two rationalizations about fixing review findings
+go. That is about 4,300 characters fewer in every execution request. Each part
+is left alone when its text is not found.
+
+None of this has been tried with Mellum yet. To watch for: whether the tool's
+result alone ends the turn, whether refusals cost more turns than they save,
+and whether a long finding breaks the tool call's JSON.
 
 ### Verification
 

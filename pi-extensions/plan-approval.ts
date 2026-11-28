@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { REPORT, SAVE_REVIEW, UNREPORTED, VERDICTS, extendRead, gateStep, ledgerLines, normalVerdict, reviewStep, reviewText,
+import { REPORT, SAVE_REVIEW, UNREPORTED, VERDICTS, adaptFinalReview, extendRead, gateStep, ledgerLines, normalVerdict, reviewStep, reviewText,
   readDropped, savedReview, stepLine, type BranchEntry, type ReviewFacts, type ReviewRecord } from "./final-review.ts";
 import { FIX_FIRST, planWarnings } from "./frozen-pytest-plans.ts";
 import { matchPrompt, projectConfig, uncommittedImplementation } from "./project-config.ts";
@@ -314,8 +314,9 @@ function adaptBrainstorming(text: string): string {
 }
 
 function adaptExecutingPlans(text: string): string {
-  // The pinned skill names the branch-finishing step in the process diagram and in the Finish section.
-  return text.replaceAll("Use superpowers:finishing-a-development-branch", REPORT_AND_STOP);
+  // The pinned skill names the branch-finishing step in the process diagram and in the Finish section, and its
+  // final review is a reviewer template and a fix pass; here the review ends at save_review.
+  return adaptFinalReview(text, REPORT_AND_STOP).replaceAll("Use superpowers:finishing-a-development-branch", REPORT_AND_STOP);
 }
 
 function adaptWritingPlans(text: string): string {

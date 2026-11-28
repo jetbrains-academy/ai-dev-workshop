@@ -498,6 +498,10 @@ test("execution projects the pinned skill's human-review handoff on load and rer
   assert.match(loaded, /## Final Review/);
   assert.match(loaded, /Report the final review and stop for human verification/);
   assert.doesNotMatch(loaded, /finishing-a-development-branch/);
+  // 2026-11-28: a PyCharm session quoted the skill's Final Review section as its reason to look for
+  // code-reviewer.md; the skill also describes a fix pass, and findings are now reported, not fixed.
+  assert.match(loaded, /`save_review`/);
+  assert.doesNotMatch(loaded, /code-reviewer\.md|fix pass|## Finish/);
   assert.equal(messages[0].content[0].text, block);
 
   const input = { path: path.relative(cwd, file) };
@@ -509,6 +513,8 @@ test("execution projects the pinned skill's human-review handoff on load and rer
   assert.match(rereadText, /## Final Review/);
   assert.match(rereadText, /Report the final review and stop for human verification/);
   assert.doesNotMatch(rereadText, /finishing-a-development-branch/);
+  assert.match(rereadText, /`save_review`/);
+  assert.doesNotMatch(rereadText, /code-reviewer\.md|fix pass|## Finish/);
   assert.equal(await readFile(file, "utf8"), upstream);
   assert.deepEqual(errors, []);
 });
