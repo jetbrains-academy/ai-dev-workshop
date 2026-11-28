@@ -5,4 +5,5 @@ __pycache__/
 .worktrees/
 .agents/
 .claude/
+.junie/
 /.pi/git/

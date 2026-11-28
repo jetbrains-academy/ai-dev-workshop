@@ -272,6 +272,25 @@ function repoRelativePath(cwd: string, file: string): string | undefined {
     .find((path) => path && !isAbsolute(path) && path.split(sep)[0] !== "..");
 }
 
+// The review package holds every change in the range. A commit can carry files that are no part of the work: on
+// 2026-11-28 one swept in the staged deletion of two documents, 1,017 lines, and the package came to 70KB where
+// 5KB is usual. Beside the package this writes the same range for the project's implementation files only, in
+// the package's own layout, and the review reads that. None when nothing in those files changed.
+function implementationDiff(cwd: string, diff: string, pathspecs: string[] | undefined): string | undefined {
+  if (!pathspecs?.length) return;
+  const range = readFileSync(join(cwd, diff), "utf8").split("\n", 1)[0].match(/^# Review package: (\S+?)\.\.(\S+)$/);
+  if (!range) return;
+  const span = `${range[1]}..${range[2]}`;
+  const stat = gitOutput(cwd, "diff", "--stat", span, "--", ...pathspecs);
+  const body = stat && gitOutput(cwd, "diff", "-U10", span, "--", ...pathspecs);
+  if (!stat || !body) return;
+  const scoped = diff.replace(/\.diff$/, "") + ".implementation.diff";
+  writeFileSync(join(cwd, scoped), [`# Review package: ${span}`, "",
+    `Implementation files only (${pathspecs.join(", ")}).`, "",
+    "## Commits", gitOutput(cwd, "log", "--oneline", span) ?? "", "", "## Files changed", stat, "", "## Diff", body, ""].join("\n"));
+  return scoped;
+}
+
 /** The review-package call for the plan's whole range; none without an approval commit or the skill's path. */
 function reviewCommand(plan: string, base: string | undefined, skill: string | undefined): string | undefined {
   if (!base || !skill) return;
@@ -513,6 +532,7 @@ export default async function planApproval(pi: ExtensionAPI) {
   let datedStage: string | undefined;
   let executingPlans: string | undefined;
   let approvalNote = false;
+  let setAside: string[] = [];
   const scriptsDir = () => (executingPlans ? join(dirname(executingPlans), "scripts") : "executing-plans/scripts");
   // Every skill read so far, adapted the same way in every later request: in planning the brainstorming skill
   // went back to its 15,530-character upstream text (2026-11-27), which also changed the cached prompt prefix.
@@ -549,10 +569,20 @@ export default async function planApproval(pi: ExtensionAPI) {
       }
     }
     // save_review is in the tool list for the whole execution stage, so the list does not change part-way.
+    // Execution offers only the project's tools. 2026-11-28: a PyCharm session carried two documentation-lookup
+    // tools from a personal Pi package in every execution request; the headless runs that measured this setup
+    // never had them. They are set aside for the stage and come back when it ends.
     const tools = pi.getActiveTools();
-    if (state?.status === "approved" && !tools.includes(SAVE_REVIEW)) pi.setActiveTools([...tools, SAVE_REVIEW]);
-    else if (state?.status !== "approved" && tools.includes(SAVE_REVIEW)) {
-      pi.setActiveTools(tools.filter((name) => name !== SAVE_REVIEW));
+    if (state?.status === "approved") {
+      const allowed = projectConfig(ctx.cwd).tools;
+      const extra = allowed ? tools.filter((name) => name !== SAVE_REVIEW && !allowed.includes(name)) : [];
+      setAside = [...new Set([...setAside, ...extra])];
+      if (extra.length || !tools.includes(SAVE_REVIEW)) {
+        pi.setActiveTools([...tools.filter((name) => name !== SAVE_REVIEW && !extra.includes(name)), SAVE_REVIEW]);
+      }
+    } else if (tools.includes(SAVE_REVIEW) || setAside.length) {
+      pi.setActiveTools([...tools.filter((name) => name !== SAVE_REVIEW), ...setAside.filter((name) => !tools.includes(name))]);
+      setAside = [];
     }
     // A saved review that no finished reply has carried (the turn was interrupted, or Pi replied with something
     // else) opens the next run, so it still reaches the user.
@@ -677,10 +707,11 @@ export default async function planApproval(pi: ExtensionAPI) {
           if (!open) return `wrote ${diff}: ${stats}\nUse \`read\` with the repo-relative path \`${diff}\`.`;
           // A new package starts the read again. It counts for the commit its range ends at, which the package
           // names on its first line; a package that ends behind HEAD leaves the newest changes unreviewed.
-          const { read: _read, head: _head, ...kept } = open;
+          const { read: _read, head: _head, dropped: _dropped, tooBig: _tooBig, ...kept } = open;
           const tip = readFileSync(join(ctx.cwd, diff), "utf8").split("\n", 1)[0].match(/^# Review package: \S+?\.\.(\S+)$/)?.[1];
           const head = tip && gitOutput(ctx.cwd, "rev-parse", "--verify", "--quiet", `${tip}^{commit}`);
-          next = { ...state, review: { ...kept, diff, ...(head ? { head } : {}) } };
+          const scoped = implementationDiff(ctx.cwd, diff, projectConfig(ctx.cwd).implementation);
+          next = { ...state, review: { ...kept, diff: scoped ?? diff, ...(head ? { head } : {}) } };
           return `wrote ${diff}: ${stats}\n${nextReviewLine(ctx, next)}`;
         });
         return { ...part, text };
@@ -779,8 +810,12 @@ export default async function planApproval(pi: ExtensionAPI) {
     // now, before the summary names the step; a compaction that then fails costs one extra read.
     if (state.review?.read && readDropped(event.branchEntries as BranchEntry[],
       event.preparation.firstKeptEntryId, state.review.read.calls)) {
-      const { read: _read, ...kept } = state.review;
-      state = { ...state, review: kept };
+      // A diff that one read could not hold, or one already dropped once, will not fit: reading it again only
+      // leads to the next compaction. That ends the review with no verdict.
+      const { read, ...kept } = state.review;
+      const dropped = (kept.dropped ?? 0) + 1;
+      const tooBig = read.through > 0 || dropped > 1;
+      state = { ...state, review: { ...kept, dropped, ...(tooBig ? { tooBig } : {}) } };
       pi.appendEntry<PlanState>(ENTRY, state);
     }
     const note = currentNote(ctx, state);
