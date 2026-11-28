@@ -1010,6 +1010,40 @@ test("save_review is offered for the whole execution stage and no other", async 
   assert.deepEqual(errors, []);
 });
 
+test("execution offers only the project's tools; a personal package's tools come back after the finish", async (context) => {
+  // 2026-11-28: a PyCharm session carried two documentation-lookup tools from a personal Pi package in every
+  // execution request. The 20 headless runs that measured this setup never had them.
+  const first = await setup(context);
+  const run = await setup(context, { cwd: first.cwd, session: first.session, activeTools: [...normalTools, "query-docs"] });
+  await run.say(planning);
+  await run.start(planning);
+  await writeFile(path.join(run.cwd, plan), twoTasks);
+  await run.say("/skill:executing-plans " + APPROVAL);
+  await run.start("/skill:executing-plans " + APPROVAL);
+  assert.deepEqual(run.activeTools(), [...normalTools, "save_review"]);
+  await run.start("Continue.");
+  assert.deepEqual(run.activeTools(), [...normalTools, "save_review"], "stable across turns");
+  await run.say(FINISH);
+  await run.start(FINISH);
+  assert.deepEqual([...run.activeTools()].sort(), [...normalTools, "query-docs"].sort());
+  assert.deepEqual([...first.errors, ...run.errors], []);
+});
+
+test("without a tool list in the project config, execution keeps every active tool", async (context) => {
+  const first = await setup(context);
+  const config = JSON.parse(await readFile(path.join(first.cwd, ".pi/project.json"), "utf8"));
+  delete config.tools;
+  await writeFile(path.join(first.cwd, ".pi/project.json"), JSON.stringify(config));
+  const run = await setup(context, { cwd: first.cwd, session: first.session, activeTools: [...normalTools, "query-docs"] });
+  await run.say(planning);
+  await run.start(planning);
+  await writeFile(path.join(run.cwd, plan), twoTasks);
+  await run.say("/skill:executing-plans " + APPROVAL);
+  await run.start("/skill:executing-plans " + APPROVAL);
+  assert.deepEqual(run.activeTools(), [...normalTools, "query-docs", "save_review"]);
+  assert.deepEqual([...first.errors, ...run.errors], []);
+});
+
 test("save_review refuses with the next step until the review is ready to give", async (context) => {
   await fakeUv(context, 0);
   const early = await approvedRun(context, { withGit: true });

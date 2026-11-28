@@ -513,6 +513,7 @@ export default async function planApproval(pi: ExtensionAPI) {
   let datedStage: string | undefined;
   let executingPlans: string | undefined;
   let approvalNote = false;
+  let setAside: string[] = [];
   const scriptsDir = () => (executingPlans ? join(dirname(executingPlans), "scripts") : "executing-plans/scripts");
   // Every skill read so far, adapted the same way in every later request: in planning the brainstorming skill
   // went back to its 15,530-character upstream text (2026-11-27), which also changed the cached prompt prefix.
@@ -549,10 +550,20 @@ export default async function planApproval(pi: ExtensionAPI) {
       }
     }
     // save_review is in the tool list for the whole execution stage, so the list does not change part-way.
+    // Execution offers only the project's tools. 2026-11-28: a PyCharm session carried two documentation-lookup
+    // tools from a personal Pi package in every execution request; the headless runs that measured this setup
+    // never had them. They are set aside for the stage and come back when it ends.
     const tools = pi.getActiveTools();
-    if (state?.status === "approved" && !tools.includes(SAVE_REVIEW)) pi.setActiveTools([...tools, SAVE_REVIEW]);
-    else if (state?.status !== "approved" && tools.includes(SAVE_REVIEW)) {
-      pi.setActiveTools(tools.filter((name) => name !== SAVE_REVIEW));
+    if (state?.status === "approved") {
+      const allowed = projectConfig(ctx.cwd).tools;
+      const extra = allowed ? tools.filter((name) => name !== SAVE_REVIEW && !allowed.includes(name)) : [];
+      setAside = [...new Set([...setAside, ...extra])];
+      if (extra.length || !tools.includes(SAVE_REVIEW)) {
+        pi.setActiveTools([...tools.filter((name) => name !== SAVE_REVIEW && !extra.includes(name)), SAVE_REVIEW]);
+      }
+    } else if (tools.includes(SAVE_REVIEW) || setAside.length) {
+      pi.setActiveTools([...tools.filter((name) => name !== SAVE_REVIEW), ...setAside.filter((name) => !tools.includes(name))]);
+      setAside = [];
     }
     // A saved review that no finished reply has carried (the turn was interrupted, or Pi replied with something
     // else) opens the next run, so it still reaches the user.

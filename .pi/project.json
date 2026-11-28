@@ -11,6 +11,7 @@
   "python": "uv run --frozen python",
   "pytest": "uv run --frozen python -m pytest",
   "testSuite": "uv run --frozen python -m pytest tests",
+  "tools": ["read", "ls", "find", "grep", "write", "edit", "bash", "tool_search"],
   "implementation": ["*.py", "templates", "pyproject.toml", "uv.lock"],
   "servers": {
     "commands": ["uvicorn", "gunicorn", "hypercorn", "daphne", "waitress-serve", "flask run", "fastapi dev", "fastapi run"],

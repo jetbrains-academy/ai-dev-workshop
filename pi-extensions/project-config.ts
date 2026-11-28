@@ -5,6 +5,9 @@ import { join } from "node:path";
 // Everything the extensions know about this project, its stack and its prompts lives in .pi/project.json,
 // so no extension carries text written for one project or one phase. A missing key turns that feature off.
 export interface ProjectConfig {
+  /** The tools execution may offer the model. Any other active tool, such as one from a personal Pi package, is
+   * set aside while a plan is executed and comes back afterwards. Without it every active tool stays. */
+  tools?: string[];
   roadmap?: string;
   /** A roadmap heading, with {n} for the phase number: "## Phase {n}". */
   phaseHeading?: string;

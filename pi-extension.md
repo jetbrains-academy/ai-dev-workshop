@@ -26,6 +26,12 @@ No extension carries text written for this project, its stack or one phase. All 
 - `python`, `pytest`, `testSuite`, `implementation`: the commands the extensions run or write into plans, and the
   files whose change during the finish check stops it.
 - `servers` and `inProcessHint`: what counts as starting a server, and what to do instead.
+- `tools`: the tools execution may offer the model. While a plan is executed, [`plan-approval.ts`](pi-extensions/plan-approval.ts)
+  sets aside any other active tool, such as one from a personal Pi package, and puts it back when the stage ends.
+  On 2026-11-28 a PyCharm session carried two documentation-lookup tools from a personal package in every
+  execution request; the 20 headless runs that measured this setup never had them, and sampling settings were
+  otherwise identical. Design and planning already offer only the read tools and the stage's saver. Not yet seen
+  in a live session. If Pi is restarted during execution, the set-aside tools stay off for that session.
 - `shellLimitSeconds`: the shell time limit.
 - `model.contextWindow`, `model.thinkingLevel`: what [`project-check.ts`](pi-extensions/project-check.ts) compares
   with Pi's settings at session start and on every model or thinking change. A mismatch shows a warning with the
