@@ -707,9 +707,9 @@ test("a ledger left before approval does not count as progress", async (context)
   assert.deepEqual(run.errors, []);
 });
 
-const compactEvent = (cwd) => ({
-  type: "session_before_compact", reason: "threshold", willRetry: false, branchEntries: [], signal: new AbortController().signal,
-  preparation: { firstKeptEntryId: "keep-1", messagesToSummarize: [], turnPrefixMessages: [], isSplitTurn: false,
+const compactEvent = (cwd, { branchEntries = [], firstKeptEntryId = "keep-1" } = {}) => ({
+  type: "session_before_compact", reason: "threshold", willRetry: false, branchEntries, signal: new AbortController().signal,
+  preparation: { firstKeptEntryId, messagesToSummarize: [], turnPrefixMessages: [], isSplitTurn: false,
     tokensBefore: 44000, fileOps: { read: new Set(["models.py"]), written: new Set(["tests/test_phase4.py"]),
       edited: new Set(["app.py"]) }, settings: {} },
 });
@@ -1067,6 +1067,43 @@ test("the tool's description names no project and stays short", async (context) 
   const tool = runner.getToolDefinition("save_review");
   assert.doesNotMatch(tool.description, /phase|complaint|fastapi|pytest|roadmap/i);
   assert.ok((tool.description + JSON.stringify(tool.parameters)).length < 900, "near 150 tokens with its schema");
+});
+
+const readEntry = (id, toolCallId) => ({ id, type: "message", parentId: null, timestamp: "", message: { role: "toolResult", toolCallId } });
+const summaryOf = async (run, options) => (await run.emit(compactEvent(run.cwd, options))).compaction.summary;
+
+test("the compaction summary names the one review step that is next", async (context) => {
+  const run = await reviewRun(context);
+  assert.ok((await summaryOf(run)).includes(`Next: \`read\` \`${run.diff}\`.`));
+  await readResult(run, { path: run.diff }, "whole diff");
+  const kept = { branchEntries: [readEntry("keep-1", "r1")], firstKeptEntryId: "keep-1" };
+  const save = await summaryOf(run, kept);
+  assert.match(save, /Next: call `save_review`\./);
+  assert.doesNotMatch(save, /review-package|code-reviewer/);
+  await writeFile(path.join(run.cwd, "app.py"), "app = 3\n");
+  assert.match(await summaryOf(run, kept), /Next: commit them with `git add app\.py`/);
+  assert.deepEqual(run.errors, []);
+});
+
+test("a compaction that drops the diff's read makes Pi read it again before a verdict", async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "whole diff");
+  const dropped = { branchEntries: [readEntry("e1", "r1"), readEntry("keep-1", "other")], firstKeptEntryId: "keep-1" };
+  assert.ok((await summaryOf(run, dropped)).includes(`Next: \`read\` \`${run.diff}\`.`));
+  await assert.rejects(() => saveReview(run), /Next: `read` `/);
+  await readResult(run, { path: run.diff }, "whole diff", { id: "r3" });
+  assert.match((await saveReview(run)).content[0].text, /^Final review:/);
+  assert.deepEqual(run.errors, []);
+});
+
+test("after a saved review the compaction summary carries it with the instruction to report and stop", async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "whole diff");
+  await saveReview(run);
+  const first = await summaryOf(run);
+  assert.match(first, /Final review: ready with fixes at [0-9a-f]{7}\n/);
+  assert.match(first, /Report this review to the user as it stands and stop for human verification\./);
+  assert.deepEqual(run.errors, []);
 });
 
 test("with every task recorded but a failing suite, Pi keeps working", async (context) => {

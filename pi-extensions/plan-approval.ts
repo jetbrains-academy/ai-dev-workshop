@@ -4,7 +4,7 @@ import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFil
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { REPORT, SAVE_REVIEW, VERDICTS, extendRead, gateStep, ledgerLines, normalVerdict, reviewStep, reviewText,
-  savedReview, stepLine, type ReviewFacts, type ReviewRecord } from "./final-review.ts";
+  readDropped, savedReview, stepLine, type BranchEntry, type ReviewFacts, type ReviewRecord } from "./final-review.ts";
 import { FIX_FIRST, planWarnings } from "./frozen-pytest-plans.ts";
 import { matchPrompt, projectConfig, uncommittedImplementation } from "./project-config.ts";
 
@@ -727,11 +727,22 @@ export default async function planApproval(pi: ExtensionAPI) {
   // a summary of about 1,200), two hit the output cap after 174 and 207 s, and one said Pi was still
   // waiting to choose an execution approach. The latest exchanges are kept as usual.
   pi.on("session_before_compact", (event, ctx) => {
-    const state = stateFor(ctx);
-    if (state?.status !== "approved" || !state.plan) return;
+    const before = stateFor(ctx);
+    if (before?.status !== "approved" || !before.plan) return;
+    const plan = before.plan;
+    let state: ApprovedState = before;
+    // A verdict is worth something only with the diff in the request. When this compaction drops the read of
+    // it, the read no longer counts and save_review asks for it again. Stored now, before the summary names the
+    // step; a compaction that then fails costs one extra read.
+    if (state.review?.read && !state.review.saved && readDropped(event.branchEntries as BranchEntry[],
+      event.preparation.firstKeptEntryId, state.review.read.calls)) {
+      const { read: _read, ...kept } = state.review;
+      state = { ...state, review: kept };
+      pi.appendEntry<PlanState>(ENTRY, state);
+    }
     const note = currentNote(ctx, state);
     // Until the last task's result has confirmed the suite, the summary still asks for it.
-    const summary = compactionSummary(state.plan, note, gitOutput(ctx.cwd, "status", "--short") ?? "",
+    const summary = compactionSummary(plan, note, gitOutput(ctx.cwd, "status", "--short") ?? "",
       event.preparation.fileOps, state.phase,
       (state.review ? "" : "Run the full test suite. ") + finalReviewInstructions(ctx, state));
     return { compaction: { summary, firstKeptEntryId: event.preparation.firstKeptEntryId,
