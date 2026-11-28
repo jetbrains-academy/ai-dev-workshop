@@ -1,0 +1,90 @@
+// The final review of an approved plan: which step comes next, what each step line says, and what the
+// save_review tool stores and returns. Pure rules; plan-approval.ts supplies the facts and keeps the record.
+//
+// 2026-11-28: in 25 full runs the review took a quarter of execution time and 6 of 23 reviews compacted and
+// started over. The hand-off pointed at a template written for a reviewer subagent, and nothing defined the end.
+// An exact next command at the end of a result was followed 111 of 114 times, so each step names the next.
+
+export const SAVE_REVIEW = "save_review";
+export const VERDICTS = ["ready", "ready with fixes", "not ready"] as const;
+export type Verdict = (typeof VERDICTS)[number];
+
+/** `head` is the commit the review covers; absent where the project has no commits to name. */
+export interface SavedReview { verdict: Verdict; summary: string; findings: string[]; head?: string }
+/** `through` is the last line read without a gap; `calls` are the reads that got there. */
+export interface ReadProgress { through: number; done: boolean; calls: string[] }
+export interface ReviewRecord { diff?: string; head?: string; read?: ReadProgress; saved?: SavedReview;
+  reported?: boolean; prompted?: boolean }
+/** `command` is the review-package call; undefined when no approval commit or skill path is known. */
+export interface ReviewFacts { uncommitted: string[]; head?: string; diffExists: boolean; command?: string }
+export type ReviewStep =
+  | { kind: "commit"; files: string[] } | { kind: "package" } | { kind: "read"; diff: string; from: number }
+  | { kind: "save" } | { kind: "report"; review: SavedReview; prompted: boolean }
+  | { kind: "done"; review: SavedReview };
+
+export const REPORT = "Report this review to the user as it stands and stop for human verification. Do not fix the " +
+  "findings. The user's finish prompt runs the checks and marks the phase done.";
+export const UNREPORTED = "This review has not reached the user. Include it in your reply, then carry on with the " +
+  "user's latest request.";
+export const SAVE_LINE = "Next: call `save_review`. Check the diff against the plan: is anything a task asked for " +
+  "missing or different, does a test exercise each new behaviour, and is there a bug you can point to by file and " +
+  "line? Do not change any files.";
+
+/** What still stands between Pi and an accepted verdict; "save" when nothing does. */
+export function gateStep(record: ReviewRecord, facts: ReviewFacts): ReviewStep {
+  if (facts.uncommitted.length) return { kind: "commit", files: facts.uncommitted };
+  if (!facts.command) return { kind: "save" };
+  if (!record.diff || record.head !== facts.head || !facts.diffExists) return { kind: "package" };
+  if (!record.read?.done) return { kind: "read", diff: record.diff, from: (record.read?.through ?? 0) + 1 };
+  return { kind: "save" };
+}
+
+/** The step to name: a saved review is reported once and is then done, whatever has changed since. */
+export function reviewStep(record: ReviewRecord, facts: ReviewFacts): ReviewStep {
+  if (!record.saved) return gateStep(record, facts);
+  return record.reported ? { kind: "done", review: record.saved }
+    : { kind: "report", review: record.saved, prompted: !!record.prompted };
+}
+
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+const at = (review: SavedReview) => (review.head ? ` at ${review.head.slice(0, 7)}` : "");
+
+/** `fallback` is the hand-off used where no review package can be built. */
+export function stepLine(step: ReviewStep, facts: ReviewFacts, fallback: string): string {
+  switch (step.kind) {
+    case "commit":
+      return `Not committed yet: ${step.files.join(", ")}. The review reads commits, and the finish step will not ` +
+        "mark the phase done while they are uncommitted.\n" +
+        `Next: commit them with \`git add ${step.files.join(" ")}\` and then \`git commit\`.`;
+    case "package":
+      return `Next: the final review. Run \`${facts.command}\` from the project root.`;
+    case "read":
+      return step.from > 1 ? `Next: \`read\` \`${step.diff}\` with \`offset\` ${step.from} for the rest.`
+        : `Next: \`read\` \`${step.diff}\`.`;
+    case "save":
+      return facts.command ? SAVE_LINE : `${fallback} Record the review with \`${SAVE_REVIEW}\`.`;
+    case "report":
+      return `${reviewText(step.review)}\n${step.prompted ? UNREPORTED : REPORT}`;
+    case "done":
+      return `The final review is recorded (\`${step.review.verdict}\`${step.review.head
+        ? ` at \`${step.review.head.slice(0, 7)}\`` : ""}). Carry on with the user's latest request.`;
+  }
+}
+
+/** Mellum's JSON breaks more often than its wording: accept any case and spacing of the three values. */
+export function normalVerdict(value: string): Verdict | undefined {
+  const wanted = oneLine(value).toLowerCase();
+  return VERDICTS.find((verdict) => verdict === wanted);
+}
+
+export function reviewText(review: SavedReview): string {
+  const findings = review.findings.map(oneLine).filter(Boolean);
+  return [`Final review: ${review.verdict}${at(review)}`, oneLine(review.summary),
+    findings.length ? `Findings:\n${findings.map((finding) => `- ${finding}`).join("\n")}` : "Findings: none."].join("\n");
+}
+
+/** The skill's own ledger line for a self-review, then one line per finding. */
+export function ledgerLines(review: SavedReview): string[] {
+  return [`Final review: self-review (no subagent tool): ${review.verdict}${at(review)}`,
+    ...review.findings.map(oneLine).filter(Boolean).map((finding) => `Final: finding (reported, not fixed): ${finding}`)];
+}

@@ -1,0 +1,68 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { REPORT, SAVE_LINE, UNREPORTED, gateStep, ledgerLines, normalVerdict, reviewStep, reviewText,
+  stepLine } from "../../pi-extensions/final-review.ts";
+
+const command = "'/s/review-package' 'docs/p.md' abc HEAD";
+const facts = (over = {}) => ({ uncommitted: [], head: "h1", diffExists: true, command, ...over });
+const read = { through: 40, done: true, calls: ["r1"] };
+const saved = { verdict: "ready with fixes", summary: "Works; one gap.", findings: ["app.py:12 no 404 test"], head: "0123456789ab" };
+
+test("the next step is the first condition that fails, in order", () => {
+  assert.deepEqual(gateStep({}, facts({ uncommitted: ["app.py"] })), { kind: "commit", files: ["app.py"] });
+  assert.deepEqual(gateStep({}, facts()), { kind: "package" });
+  assert.deepEqual(gateStep({ diff: "d.diff", head: "h0", read }, facts()), { kind: "package" }, "HEAD moved");
+  assert.deepEqual(gateStep({ diff: "d.diff", head: "h1", read }, facts({ diffExists: false })), { kind: "package" });
+  assert.deepEqual(gateStep({ diff: "d.diff", head: "h1" }, facts()), { kind: "read", diff: "d.diff", from: 1 });
+  assert.deepEqual(gateStep({ diff: "d.diff", head: "h1", read: { through: 2000, done: false, calls: ["r1"] } }, facts()),
+    { kind: "read", diff: "d.diff", from: 2001 });
+  assert.deepEqual(gateStep({ diff: "d.diff", head: "h1", read }, facts()), { kind: "save" });
+  assert.deepEqual(gateStep({}, facts({ command: undefined, head: undefined })), { kind: "save" }, "no package possible");
+});
+
+test("a saved review comes before the gate: report it, then it is done", () => {
+  const dirty = facts({ uncommitted: ["app.py"], head: "h9" });
+  assert.deepEqual(reviewStep({ saved }, dirty), { kind: "report", review: saved, prompted: false });
+  assert.deepEqual(reviewStep({ saved, prompted: true }, dirty), { kind: "report", review: saved, prompted: true });
+  assert.deepEqual(reviewStep({ saved, reported: true }, dirty), { kind: "done", review: saved });
+  assert.deepEqual(gateStep({ saved, reported: true }, dirty), { kind: "commit", files: ["app.py"] }, "a later call is gated again");
+});
+
+test("each step line ends with the one thing to do", () => {
+  const line = (step, f = facts()) => stepLine(step, f, "FALLBACK.");
+  assert.equal(line({ kind: "commit", files: ["app.py", "tests/t.py"] }),
+    "Not committed yet: app.py, tests/t.py. The review reads commits, and the finish step will not mark the phase " +
+    "done while they are uncommitted.\nNext: commit them with `git add app.py tests/t.py` and then `git commit`.");
+  assert.equal(line({ kind: "package" }), `Next: the final review. Run \`${command}\` from the project root.`);
+  assert.equal(line({ kind: "read", diff: "w/r.diff", from: 1 }), "Next: `read` `w/r.diff`.");
+  assert.equal(line({ kind: "read", diff: "w/r.diff", from: 2001 }), "Next: `read` `w/r.diff` with `offset` 2001 for the rest.");
+  assert.equal(line({ kind: "save" }), SAVE_LINE);
+  assert.equal(SAVE_LINE, "Next: call `save_review`. Check the diff against the plan: is anything a task asked for " +
+    "missing or different, does a test exercise each new behaviour, and is there a bug you can point to by file and " +
+    "line? Do not change any files.");
+  assert.equal(line({ kind: "save" }, facts({ command: undefined })), "FALLBACK. Record the review with `save_review`.");
+  assert.equal(line({ kind: "report", review: saved, prompted: false }), `${reviewText(saved)}\n${REPORT}`);
+  assert.equal(line({ kind: "report", review: saved, prompted: true }), `${reviewText(saved)}\n${UNREPORTED}`);
+  assert.equal(line({ kind: "done", review: saved }),
+    "The final review is recorded (`ready with fixes` at `0123456`). Carry on with the user's latest request.");
+  assert.equal(REPORT, "Report this review to the user as it stands and stop for human verification. Do not fix the " +
+    "findings. The user's finish prompt runs the checks and marks the phase done.");
+  assert.equal(UNREPORTED, "This review has not reached the user. Include it in your reply, then carry on with the " +
+    "user's latest request.");
+});
+
+test("the review text and ledger lines name the verdict, the commit and each finding on one line", () => {
+  assert.equal(reviewText(saved), "Final review: ready with fixes at 0123456\nWorks; one gap.\nFindings:\n- app.py:12 no 404 test");
+  assert.equal(reviewText({ ...saved, findings: [], head: undefined }), "Final review: ready with fixes\nWorks; one gap.\nFindings: none.");
+  assert.deepEqual(ledgerLines({ ...saved, findings: ["app.py:3 `x`\n  is unused"] }), [
+    "Final review: self-review (no subagent tool): ready with fixes at 0123456",
+    "Final: finding (reported, not fixed): app.py:3 `x` is unused",
+  ]);
+});
+
+test("a verdict is matched whatever its case and spacing; anything else is not a verdict", () => {
+  assert.equal(normalVerdict(" Ready "), "ready");
+  assert.equal(normalVerdict("ready  With fixes"), "ready with fixes");
+  assert.equal(normalVerdict("NOT READY"), "not ready");
+  assert.equal(normalVerdict("yes"), undefined);
+});
