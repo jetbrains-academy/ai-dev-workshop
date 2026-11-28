@@ -481,17 +481,24 @@ tool, the diagram's fix-pass and delete-the-workspace boxes become one
 go. That is about 4,300 characters fewer in every execution request. Each part
 is left alone when its text is not found.
 
-In 4 full runs on 2026-11-28 Mellum called `save_review` once in each, the call
-was accepted the first time, and the turn ended with the tool's result. No run
-looked for `code-reviewer.md` (20 of 23 before) and each read the diff once. The
-review stage took 13 to 77 seconds (before: median 78, and over two minutes in
-8 of 23). One run called the tool early, with a task unrecorded; the refusal
-named the next step and cost about 10 seconds. One run rewrote the plan path in
-the given `review-package` command and failed twice; a failed package gets no
-step line. Three of the four reviews had no findings, and one said `ready` over
-a template that showed "Closed" twice. Not yet seen with Mellum: a cut-off
-read, a read dropped by a compaction, an interrupted review turn, and a verdict
-other than `ready`.
+In 20 full runs on 2026-11-28 the review stage took 13 to 77 seconds, median
+27; before, the median was 78 and 8 of 23 took over two minutes. `save_review`
+was called and accepted in 19 runs, and the turn ended on its result or after
+one more run of the suite. No run looked for `code-reviewer.md` (20 of 23
+before), one compacted during the review (7 of 23 before), and none edited a
+file after its review. All 20 finished inside 10 minutes and were marked done.
+
+One run ended without a review: it mistyped the package script's path, called
+`save_review` anyway, was refused with the command, and stopped. Failed package
+commands came 4 times in 3 runs, each a mangled copy of the long absolute path.
+Two runs called the tool early, with a task unrecorded; the refusal named the
+next step and cost about 10 seconds.
+
+The reviews are close to empty: 19 said `ready`, one had findings, and both runs
+that failed an acceptance check (the "Closed" label doubled, and missing) were
+reviewed `ready`. The presenter's own check remains the acceptance check. Not
+yet seen with Mellum: a cut-off read, a read dropped by a compaction, an
+interrupted review turn, and a verdict other than `ready`.
 
 ### Verification
 
