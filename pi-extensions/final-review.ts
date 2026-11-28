@@ -15,8 +15,10 @@ export interface SavedReview { verdict: Verdict; summary: string; findings: stri
  * model request has carried those reads: Pi runs a whole batch of tool calls before the model sees any result.
  * `tooLong` is a line Pi's read cannot return. */
 export interface ReadProgress { through: number; done: boolean; calls: string[]; sent?: boolean; tooLong?: number }
+/** `dropped` counts compactions that dropped the diff's read; `tooBig` marks a diff that will not stay in the
+ * request. Both start again with a new package. */
 export interface ReviewRecord { diff?: string; head?: string; read?: ReadProgress; saved?: SavedReview;
-  reported?: boolean; prompted?: boolean }
+  reported?: boolean; prompted?: boolean; dropped?: number; tooBig?: boolean }
 /** `command` is the review-package call; undefined when no approval commit or skill path is known. `base` is the
  * approval commit, `head` the current one. */
 export interface ReviewFacts { uncommitted: string[]; head?: string; base?: string; diffExists: boolean; command?: string }
@@ -52,6 +54,11 @@ export function gateStep(record: ReviewRecord, facts: ReviewFacts): ReviewStep {
       `are none, ${TELL[0].toLowerCase()}${TELL.slice(1)}` };
   }
   if (!record.diff || record.head !== facts.head || !facts.diffExists) return { kind: "package" };
+  if (record.tooBig) {
+    // 2026-11-28: a 70KB diff went round between read and compaction until the session was stopped.
+    return { kind: "blocked", why: `\`${record.diff}\` is too large to stay in the request, so it cannot be reviewed ` +
+      `here and no verdict can be saved. ${TELL}` };
+  }
   if (record.read?.tooLong) {
     return { kind: "blocked", why: `Line ${record.read.tooLong} of \`${record.diff}\` is too long for \`read\`, so the ` +
       `diff cannot be read whole and no verdict can be saved. ${TELL}` };

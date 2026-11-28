@@ -430,7 +430,11 @@ and it ends at a tool, `save_review`. The rules are in
    instead, and the phase was not marked done.
 2. With nothing left to commit, the result (of the last task, or of the commit)
    ends with the `review-package` command and the commit recorded at approval.
-3. The package's result ends with the repo-relative diff to `read`. A read that
+3. The package's result ends with the repo-relative diff to `read`. Where the project config lists
+   `implementation` files, that is a second file the extension writes beside the package: the same range for
+   those files only. A commit can carry files that are no part of the work. In a PyCharm session on 2026-11-28
+   one swept in the staged deletion of two documents, 1,017 lines, and the package came to 70KB where 5KB is
+   usual. A read that
    Pi cuts off (2,000 lines, 50KB or the call's `limit`) is answered with the
    `offset` for the rest.
 4. When the diff has been read to its last line, the result says to call
@@ -471,6 +475,13 @@ done. If the compaction dropped the result of the diff's read, that read no
 longer counts: the summary says to read the diff again and `save_review` refuses
 until it has been. In 6 of 23 reviews on 2026-11-28 a compaction restarted the
 whole review, about 140 seconds each.
+
+A diff that will not stay in the request ends the review with no verdict: the
+step says it is too large to review here and tells Pi to tell the presenter and
+stop. That is decided when a compaction drops the read of a diff that one read
+could not hold, or drops a read for the second time. In the PyCharm session
+above the 70KB diff went round between read and compaction, twice, until the
+session was stopped. A new package starts the count again.
 
 A saved review counts as reported when a run ends normally and its last reply
 states that verdict: `ready` inside "already", "not ready" or "ready with fixes"

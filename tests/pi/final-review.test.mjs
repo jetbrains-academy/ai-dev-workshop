@@ -167,3 +167,12 @@ test("a reply gives the verdict only when it states that verdict and not another
   assert.equal(replyGives("The verdict is NOT READY: the route is missing.", "not ready"), true);
   assert.equal(replyGives("Not ready yet, but ready with fixes after one change.", "ready with fixes"), true);
 });
+
+test("a diff marked too large for the request blocks the review until a new package is built", () => {
+  const record = { diff: "w/r.diff", head: "h1", read: { through: 0, done: true, calls: ["r1"], sent: true }, tooBig: true };
+  const step = gateStep(record, facts());
+  assert.equal(step.kind, "blocked");
+  assert.equal(stepLine(step, facts(), "F."), "`w/r.diff` is too large to stay in the request, so it cannot be reviewed here and " +
+    "no verdict can be saved. Tell the user and stop for human verification.");
+  assert.deepEqual(gateStep({ ...record, head: "h0" }, facts()), { kind: "package" }, "a package for the current commit comes first");
+});

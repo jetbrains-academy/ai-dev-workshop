@@ -912,7 +912,7 @@ test("completion reports a green suite and gives Pi repo-relative final review p
 // An approved run at the start of the final review: git, the package under .pi/git as Pi installs it, an
 // implementation commit, both tasks recorded and the review package really built. These tests do not run the
 // real task-done, so the ledger it would have written is created here.
-async function reviewRun(context, { suite = 0 } = {}) {
+async function reviewRun(context, { suite = 0, change } = {}) {
   await fakeUv(context, suite);
   const run = await approvedRun(context, { withGit: true });
   const packageDir = ".pi/git/github.com/obra/superpowers";
@@ -921,7 +921,8 @@ async function reviewRun(context, { suite = 0 } = {}) {
   const baseDir = path.join(run.cwd, packageDir, "skills/executing-plans");
   await run.start(APPROVAL, [{ ...executingSkill, baseDir, filePath: path.join(baseDir, "SKILL.md") }]);
   run.base = git(run.cwd, "rev-parse", "HEAD");
-  git(run.cwd, "-c", "user.email=t@localhost", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "implementation");
+  if (change) await change(run);
+  else git(run.cwd, "-c", "user.email=t@localhost", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "implementation");
   await run.result(taskDone(1), ledgerLine(1));
   run.completed = await run.result(taskDone(2), ledgerLine(2));
   // With a failing suite the last task's result gives no hand-off; the compaction summary still has the command.
@@ -1304,6 +1305,61 @@ test("a reply that states another verdict does not report the saved one", async 
   await saveReview(run, { ...review, verdict: "ready", findings: [] });
   await ended(run, "The verdict is not ready.");
   assert.equal(reviewNotes(await run.start("Anything else?")).length, 1);
+  assert.deepEqual(run.errors, []);
+});
+
+// 2026-11-28, a PyCharm session: a task's commit swept in the staged deletion of two documents (1,017 lines), the
+// review diff came to 70KB where 5KB is usual, one read could not hold it, and each compaction dropped what had
+// been read. The review went round until it was stopped.
+test("the review reads a diff of the project's implementation files only", async (context) => {
+  const run = await reviewRun(context, { change: async ({ cwd }) => {
+    await mkdir(path.join(cwd, "docs"), { recursive: true });
+    await writeFile(path.join(cwd, "docs/notes.md"), "a long document\n".repeat(400));
+    await writeFile(path.join(cwd, "app.py"), "app = 1\n");
+    git(cwd, "add", "docs/notes.md", "app.py");
+    git(cwd, "-c", "user.email=t@localhost", "-c", "user.name=T", "commit", "-q", "-m", "implementation");
+  } });
+  const said = run.packaged.content[0].text;
+  const scoped = run.diff.replace(/\.diff$/, ".implementation.diff");
+  assert.ok(said.trimEnd().endsWith(`Next: \`read\` \`${scoped}\`.`), said);
+  const body = await readFile(path.join(run.cwd, scoped), "utf8");
+  assert.match(body, /^# Review package: \S+\.\.HEAD\n/);
+  assert.match(body, /\+app = 1/);
+  assert.doesNotMatch(body, /a long document|notes\.md/);
+  assert.match(body, /## Commits\n[0-9a-f]+ implementation\n/);
+  assert.ok(body.length < 1500, "the documents are not in it");
+  const whole = await readFile(path.join(run.cwd, run.diff), "utf8");
+  assert.match(whole, /a long document/, "the package itself is untouched");
+  await readResult(run, { path: scoped }, body);
+  assert.match((await saveReview(run)).content[0].text, /^Final review: ready with fixes at /);
+  assert.deepEqual(run.errors, []);
+});
+
+test("a diff that cannot stay in the request ends the review with no verdict", async (context) => {
+  const run = await reviewRun(context);
+  const dropped = (id) => ({ branchEntries: [readEntry("e1", id), readEntry("keep-1", "other")], firstKeptEntryId: "keep-1" });
+  // One read could not hold it, and a compaction then drops that read: it will not fit.
+  await readResult(run, { path: run.diff }, "x\n\n[Showing lines 1-858 of 1211 (50.0KB limit). Use offset=859 to continue.]");
+  const summary = await summaryOf(run, dropped("r1"));
+  const stop = `\`${run.diff}\` is too large to stay in the request, so it cannot be reviewed here and no verdict can be saved. Tell the user and stop for human verification.`;
+  assert.ok(summary.includes(stop), summary);
+  assert.doesNotMatch(summary, /Next: `read`/);
+  await assert.rejects(() => saveReview(run), /too large to stay in the request/);
+  const reread = await readResult(run, { path: run.diff }, "whole diff", { id: "r2" });
+  assert.ok(reread.content.at(-1).text.includes("too large to stay in the request"), "reading it again changes nothing");
+  // A new package starts over.
+  await run.result(run.command, execFileSync("bash", ["-c", run.command], { cwd: run.cwd, encoding: "utf8" }));
+  assert.ok((await summaryOf(run)).includes(`Next: \`read\` \`${run.diff}\`.`));
+  assert.deepEqual(run.errors, []);
+});
+
+test("a diff that fitted in one read gets one more read after a compaction, then the same stop", async (context) => {
+  const run = await reviewRun(context);
+  const dropped = (id) => ({ branchEntries: [readEntry("e1", id), readEntry("keep-1", "other")], firstKeptEntryId: "keep-1" });
+  await readResult(run, { path: run.diff }, "whole diff");
+  assert.ok((await summaryOf(run, dropped("r1"))).includes(`Next: \`read\` \`${run.diff}\`.`));
+  await readResult(run, { path: run.diff }, "whole diff", { id: "r2" });
+  assert.match(await summaryOf(run, dropped("r2")), /too large to stay in the request/);
   assert.deepEqual(run.errors, []);
 });
 
