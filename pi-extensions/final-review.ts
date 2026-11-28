@@ -83,6 +83,11 @@ export function reviewText(review: SavedReview): string {
     findings.length ? `Findings:\n${findings.map((finding) => `- ${finding}`).join("\n")}` : "Findings: none."].join("\n");
 }
 
+/** What the tool keeps: each text on one line, empty findings dropped, the commit the package was built at. */
+export function savedReview(verdict: Verdict, summary: string, findings: string[], head?: string): SavedReview {
+  return { verdict, summary: oneLine(summary), findings: findings.map(oneLine).filter(Boolean), ...(head ? { head } : {}) };
+}
+
 /** The skill's own ledger line for a self-review, then one line per finding. */
 export function ledgerLines(review: SavedReview): string[] {
   return [`Final review: self-review (no subagent tool): ${review.verdict}${at(review)}`,

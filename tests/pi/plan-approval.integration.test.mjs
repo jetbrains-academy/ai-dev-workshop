@@ -100,7 +100,7 @@ test("drafting exposes the stage's saver and restores the prior tools after plan
   await writeFile(path.join(run.cwd, "docs/superpowers/plans/current.md"), "# Plan\n");
   await resumed.say(APPROVAL);
   await resumed.start(APPROVAL);
-  assert.deepEqual(resumed.activeTools(), normalTools);
+  assert.deepEqual(resumed.activeTools(), [...normalTools, "save_review"]);
   assert.deepEqual([...run.errors, ...resumed.errors], []);
 });
 
@@ -980,6 +980,93 @@ test("building the package again clears what was read", async (context) => {
   const summary = (await run.emit(compactEvent(run.cwd))).compaction.summary;
   assert.ok(summary.includes(`Next: \`read\` \`${run.diff}\`.`), summary);
   assert.deepEqual(run.errors, []);
+});
+
+const review = { verdict: "ready with fixes", summary: "Works; one gap.", findings: ["app.py:1 no test for the\n  empty case"] };
+const saveReview = (run, input = review) => run.runner.getToolDefinition("save_review")
+  .execute("save", input, undefined, undefined, run.runner.createToolContext("save", undefined));
+
+test("save_review is offered for the whole execution stage and no other", async (context) => {
+  const { errors, say, start, activeTools } = await approvedRun(context);
+  assert.ok(activeTools().includes("save_review"));
+  assert.deepEqual(activeTools().filter((name) => name !== "save_review"), normalTools);
+  await say(FINISH);
+  await start(FINISH);
+  assert.deepEqual(activeTools(), normalTools);
+  assert.deepEqual(errors, []);
+});
+
+test("save_review refuses with the next step until the review is ready to give", async (context) => {
+  await fakeUv(context, 0);
+  const early = await approvedRun(context, { withGit: true });
+  await assert.rejects(() => saveReview(early), /Next: Task 1\b/);
+  const run = await reviewRun(context);
+  await assert.rejects(() => saveReview(run), new RegExp(`Next: \`read\` \`${run.diff.replaceAll(".", "\\.")}\`\\.$`));
+  await readResult(run, { path: run.diff }, "x\n\n[Showing lines 1-9 of 20. Use offset=10 to continue.]");
+  await assert.rejects(() => saveReview(run), /with `offset` 10 for the rest\.$/);
+  await readResult(run, { path: run.diff, offset: 10 }, "rest", { id: "r2" });
+  await assert.rejects(() => saveReview(run, { ...review, verdict: "yes" }), /ready, ready with fixes, not ready/);
+  await writeFile(path.join(run.cwd, "app.py"), "app = 2\n");
+  await assert.rejects(() => saveReview(run), /Not committed yet: app\.py\.[^]*Next: commit them/);
+  git(run.cwd, "add", "app.py");
+  git(run.cwd, "-c", "user.email=t@localhost", "-c", "user.name=T", "commit", "-q", "-m", "more");
+  await assert.rejects(() => saveReview(run), /Next: the final review\. Run `/, "HEAD moved since the package");
+  assert.deepEqual(run.errors, []);
+});
+
+test("save_review refuses when the package's diff is gone", async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "whole diff");
+  await rm(path.join(run.cwd, run.diff));
+  await assert.rejects(() => saveReview(run), /Next: the final review\. Run `/);
+  assert.deepEqual(run.errors, []);
+});
+
+test("an accepted review is written to the ledger, kept in the session and returned with the stop", async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "whole diff");
+  const head = git(run.cwd, "rev-parse", "HEAD");
+  const out = await saveReview(run, { ...review, verdict: " Ready with  fixes " });   // Review Focus 3
+  const text = out.content[0].text;
+  assert.ok(text.startsWith(`Final review: ready with fixes at ${head.slice(0, 7)}\nWorks; one gap.\nFindings:\n- app.py:1 no test for the empty case`), text);
+  assert.ok(text.endsWith("Report this review to the user as it stands and stop for human verification. Do not fix " +
+    "the findings. The user's finish prompt runs the checks and marks the phase done."), text);
+  const ledger = await readFile(path.join(run.cwd, path.dirname(run.diff), "progress.md"), "utf8");
+  assert.ok(ledger.includes(`\nFinal review: self-review (no subagent tool): ready with fixes at ${head.slice(0, 7)}\n` +
+    "Final: finding (reported, not fixed): app.py:1 no test for the empty case\n"), ledger);
+  const state = run.session.getBranch().findLast((entry) => entry.customType === "plan-approval").data;
+  assert.deepEqual(state.review.saved, { verdict: "ready with fixes", summary: "Works; one gap.",
+    findings: ["app.py:1 no test for the empty case"], head });
+  assert.deepEqual(state.progress.recorded, [1, 2], "task progress is kept");
+  await saveReview(run, { ...review, verdict: "ready", findings: [] });
+  assert.equal(run.session.getBranch().findLast((entry) => entry.customType === "plan-approval").data.review.saved.verdict, "ready");
+  assert.deepEqual(run.errors, []);
+});
+
+test("without a ledger the review is still accepted", async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "whole diff");
+  await rm(path.join(run.cwd, path.dirname(run.diff), "progress.md"), { force: true });
+  assert.match((await saveReview(run)).content[0].text, /^Final review: ready with fixes at /);
+  assert.deepEqual(run.errors, []);
+});
+
+// Review Focus 5.
+test("in a project with no approval commit, the hand-off names save_review and the tool accepts", async (context) => {
+  await fakeUv(context, 0);
+  const run = await approvedRun(context);
+  await run.result(taskDone(1), ledgerLine(1));
+  const text = (await run.result(taskDone(2), ledgerLine(2))).content.at(-1).text;
+  assert.ok(text.endsWith("Record the review with `save_review`."), text);
+  assert.match((await saveReview(run)).content[0].text, /^Final review: ready with fixes\n/);
+  assert.deepEqual(run.errors, []);
+});
+
+test("the tool's description names no project and stays short", async (context) => {
+  const { runner } = await approvedRun(context);
+  const tool = runner.getToolDefinition("save_review");
+  assert.doesNotMatch(tool.description, /phase|complaint|fastapi|pytest|roadmap/i);
+  assert.ok((tool.description + JSON.stringify(tool.parameters)).length < 900, "near 150 tokens with its schema");
 });
 
 test("with every task recorded but a failing suite, Pi keeps working", async (context) => {

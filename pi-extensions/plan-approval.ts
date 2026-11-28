@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { extendRead, gateStep, reviewStep, stepLine, type ReviewFacts, type ReviewRecord } from "./final-review.ts";
+import { REPORT, SAVE_REVIEW, VERDICTS, extendRead, gateStep, ledgerLines, normalVerdict, reviewStep, reviewText,
+  savedReview, stepLine, type ReviewFacts, type ReviewRecord } from "./final-review.ts";
 import { FIX_FIRST, planWarnings } from "./frozen-pytest-plans.ts";
 import { matchPrompt, projectConfig, uncommittedImplementation } from "./project-config.ts";
 
@@ -235,6 +236,19 @@ export function readLedger(cwd: string, plan: string): number[] {
   }).sort((a, b) => a - b);
 }
 
+/** The plan's ledger file, where the final review is recorded beside the tasks. */
+export function ledgerFile(cwd: string, plan: string): string | undefined {
+  const root = join(cwd, ".superpowers/sdd");
+  if (!statIfPresent(root)) return;
+  const wanted = resolve(cwd, plan);
+  return readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory())
+    .map((entry) => join(root, entry.name, "progress.md")).find((file) => {
+      if (!statIfPresent(file)) return false;
+      const named = readFileSync(file, "utf8").split("\n", 1)[0].match(/^# SDD ledger — plan: (.+)$/)?.[1];
+      return !!named && resolve(cwd, named.trim()) === wanted;
+    });
+}
+
 function gitOutput(cwd: string, ...args: string[]): string | undefined {
   try {
     return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -442,6 +456,52 @@ export default async function planApproval(pi: ExtensionAPI) {
     });
   }
 
+  // The end of the final review. It accepts a verdict only for the commit whose whole diff is in the request,
+  // and its result is what tells Pi to report and stop. Each refusal names the one next step.
+  pi.registerTool({
+    name: SAVE_REVIEW,
+    label: "Save final review",
+    description: "Record the final review of the plan's changes and end the review. Give a verdict (ready, ready " +
+      "with fixes, or not ready), a one- or two-sentence summary, and one line per finding: file:line, what is " +
+      "wrong, why it matters. Findings are reported, not fixed.",
+    defaultActive: false,
+    exposure: "model-only",
+    parameters: Type.Object({
+      verdict: Type.String({ description: VERDICTS.join(", ") }),
+      summary: Type.String({ description: "One or two sentences" }),
+      findings: Type.Array(Type.String(), { description: "One line each; empty when there are none" }),
+    }),
+    async execute(_id, { verdict, summary, findings }, _signal, _onUpdate, ctx) {
+      const state = stateFor(ctx);
+      if (state?.status !== "approved" || !state.plan) {
+        throw new Error(SAVE_REVIEW + " is available only while a plan is being executed.");
+      }
+      const progress = state.progress ?? { started: {}, recorded: [] };
+      const ledger = readLedger(ctx.cwd, state.plan).filter((n) => !(state.staleLedger ?? []).includes(n));
+      const left = planTasks(readFileSync(join(ctx.cwd, state.plan), "utf8"))
+        .find((task) => !progress.recorded.includes(task.number) && !ledger.includes(task.number));
+      if (left) {
+        throw new Error("The plan still has a task to record. " +
+          nextTaskLine(state.plan, left, progress.started[left.number], scriptsDir(), { test: taskTest(ctx.cwd) }));
+      }
+      const accepted = normalVerdict(verdict);
+      if (!accepted) throw new Error(`The verdict must be one of: ${VERDICTS.join(", ")}.`);
+      const record = state.review ?? {};
+      const facts = reviewFacts(ctx, state);
+      const step = gateStep(record, facts);
+      if (step.kind !== "save") throw new Error(stepLine(step, facts, FINAL_REVIEW_HANDOFF));
+      const saved = savedReview(accepted, summary, findings, facts.command ? record.head : undefined);
+      const file = ledgerFile(ctx.cwd, state.plan);
+      if (file) {
+        const ends = readFileSync(file, "utf8").endsWith("\n");
+        appendFileSync(file, (ends ? "" : "\n") + ledgerLines(saved).join("\n") + "\n");
+      }
+      const { reported: _reported, prompted: _prompted, ...kept } = record;
+      pi.appendEntry<PlanState>(ENTRY, { ...state, review: { ...kept, saved } });
+      return { content: [{ type: "text", text: `${reviewText(saved)}\n${REPORT}` }], details: undefined };
+    },
+  });
+
   let brainstorming: string | undefined;
   let writingPlans: string | undefined;
   let datedStage: string | undefined;
@@ -481,6 +541,12 @@ export default async function planApproval(pi: ExtensionAPI) {
         pi.setActiveTools(previous?.type === "custom" ? previous.data as string[]
           : active.filter((name) => name !== SAVE_DESIGN && name !== SAVE_PLAN));
       }
+    }
+    // save_review is in the tool list for the whole execution stage, so the list does not change part-way.
+    const tools = pi.getActiveTools();
+    if (state?.status === "approved" && !tools.includes(SAVE_REVIEW)) pi.setActiveTools([...tools, SAVE_REVIEW]);
+    else if (state?.status !== "approved" && tools.includes(SAVE_REVIEW)) {
+      pi.setActiveTools(tools.filter((name) => name !== SAVE_REVIEW));
     }
     if (approvalNote) {
       approvalNote = false;
