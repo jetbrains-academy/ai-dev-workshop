@@ -912,8 +912,8 @@ test("completion reports a green suite and gives Pi repo-relative final review p
 // An approved run at the start of the final review: git, the package under .pi/git as Pi installs it, an
 // implementation commit, both tasks recorded and the review package really built. These tests do not run the
 // real task-done, so the ledger it would have written is created here.
-async function reviewRun(context) {
-  await fakeUv(context, 0);
+async function reviewRun(context, { suite = 0 } = {}) {
+  await fakeUv(context, suite);
   const run = await approvedRun(context, { withGit: true });
   const packageDir = ".pi/git/github.com/obra/superpowers";
   await mkdir(path.dirname(path.join(run.cwd, packageDir)), { recursive: true });
@@ -924,7 +924,9 @@ async function reviewRun(context) {
   git(run.cwd, "-c", "user.email=t@localhost", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "implementation");
   await run.result(taskDone(1), ledgerLine(1));
   run.completed = await run.result(taskDone(2), ledgerLine(2));
-  run.command = run.completed.content[1].text.match(/Run `([^`]+)`/)[1];
+  // With a failing suite the last task's result gives no hand-off; the compaction summary still has the command.
+  run.command = (run.completed?.content[1].text ?? (await run.emit(compactEvent(run.cwd))).compaction.summary)
+    .match(/Run `([^`]+)`/)[1];
   run.packaged = await run.result(run.command, execFileSync("bash", ["-c", run.command], { cwd: run.cwd, encoding: "utf8" }));
   run.diff = run.packaged.content[0].text.match(/wrote (\S+\.diff):/)[1];
   await writeFile(path.join(run.cwd, path.dirname(run.diff), "progress.md"), `# SDD ledger — plan: ${plan}\n`);
@@ -1161,6 +1163,46 @@ test("the finish prompt gets no review note", async (context) => {
   await ended(run, "cut off", "aborted");
   await run.say(FINISH);
   assert.deepEqual(reviewNotes(await run.start(FINISH)), []);
+  assert.deepEqual(run.errors, []);
+});
+
+// Final review findings, 2026-11-28.
+test("a review the last task's result did not open is opened by the package, and can be saved", async (context) => {
+  // The suite failed at the last task-done, so no hand-off was given and nothing marked the review open. The
+  // package was then recorded nowhere, and save_review asked for the package again without end.
+  const run = await reviewRun(context, { suite: 1 });
+  assert.equal(run.completed, undefined, "no hand-off with a failing suite");
+  assert.ok(run.packaged.content[0].text.trimEnd().endsWith(`Next: \`read\` \`${run.diff}\`.`), run.packaged.content[0].text);
+  const read = await readResult(run, { path: run.diff }, "whole diff");
+  assert.match(read.content.at(-1).text, /^Next: call `save_review`\./);
+  assert.match((await saveReview(run)).content[0].text, /^Final review: ready with fixes at /);
+  assert.deepEqual(run.errors, []);
+});
+
+test("a package built before the last task is recorded is not the review's", async (context) => {
+  const run = await approvedRun(context, { withGit: true });
+  await run.result(taskDone(1), ledgerLine(1));
+  const early = await run.result("'/s/review-package' 'p.md' abc HEAD", `wrote ${run.cwd}/.superpowers/sdd/p/review-a..b.diff: 1 commit(s), 10 bytes`);
+  assert.ok(early.content[0].text.endsWith("Use `read` with the repo-relative path `.superpowers/sdd/p/review-a..b.diff`."), early.content[0].text);
+  assert.deepEqual(run.errors, []);
+});
+
+test("the verdict must be a word of the reply: `ready` inside `already` does not report the review", async (context) => {
+  const run = await reviewRun(context);
+  await readResult(run, { path: run.diff }, "whole diff");
+  await saveReview(run, { ...review, verdict: "ready", findings: [] });
+  await ended(run, "I have already committed the docs.");
+  assert.equal(reviewNotes(await run.start("Anything else?")).length, 1);
+  await ended(run, "The review's verdict was: ready.");
+  assert.deepEqual(reviewNotes(await run.start("Thanks.")), []);
+  assert.deepEqual(run.errors, []);
+});
+
+test("a later review needs the diff in the request too", async (context) => {
+  const run = await savedRun(context);
+  const dropped = { branchEntries: [readEntry("e1", "r1"), readEntry("keep-1", "other")], firstKeptEntryId: "keep-1" };
+  await run.emit(compactEvent(run.cwd, dropped));
+  await assert.rejects(() => saveReview(run, { ...review, verdict: "not ready" }), /Next: `read` `/);
   assert.deepEqual(run.errors, []);
 });
 

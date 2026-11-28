@@ -478,13 +478,10 @@ export default async function planApproval(pi: ExtensionAPI) {
       if (state?.status !== "approved" || !state.plan) {
         throw new Error(SAVE_REVIEW + " is available only while a plan is being executed.");
       }
-      const progress = state.progress ?? { started: {}, recorded: [] };
-      const ledger = readLedger(ctx.cwd, state.plan).filter((n) => !(state.staleLedger ?? []).includes(n));
-      const left = planTasks(readFileSync(join(ctx.cwd, state.plan), "utf8"))
-        .find((task) => !progress.recorded.includes(task.number) && !ledger.includes(task.number));
+      const { left } = taskLeft(ctx, state);
       if (left) {
-        throw new Error("The plan still has a task to record. " +
-          nextTaskLine(state.plan, left, progress.started[left.number], scriptsDir(), { test: taskTest(ctx.cwd) }));
+        throw new Error("The plan still has a task to record. " + nextTaskLine(state.plan, left,
+          state.progress?.started[left.number], scriptsDir(), { test: taskTest(ctx.cwd) }));
       }
       const accepted = normalVerdict(verdict);
       if (!accepted) throw new Error(`The verdict must be one of: ${VERDICTS.join(", ")}.`);
@@ -588,6 +585,14 @@ export default async function planApproval(pi: ExtensionAPI) {
 
   // Track executing-plans' own scripts from their results: a printed brief and base start a task, a
   // printed ledger line records it. Kept in session entries, since the workspace can be deleted.
+  // The plan's tasks and the first with no record yet, from this session's results or the plan's ledger.
+  const taskLeft = (ctx: ExtensionContext, state: ApprovedState): { tasks: PlanTask[]; left?: PlanTask } => {
+    if (!state.plan || !statIfPresent(join(ctx.cwd, state.plan))) return { tasks: [] };
+    const recorded = state.progress?.recorded ?? [];
+    const ledger = readLedger(ctx.cwd, state.plan).filter((n) => !(state.staleLedger ?? []).includes(n));
+    const tasks = planTasks(readFileSync(join(ctx.cwd, state.plan), "utf8"));
+    return { tasks, left: tasks.find((task) => !recorded.includes(task.number) && !ledger.includes(task.number)) };
+  };
   // What the review step lines are built from. The package holds commits only, so uncommitted implementation
   // files come first; a package counts for the HEAD it was built at and while its diff is on disk.
   const reviewFacts = (ctx: ExtensionContext, state: ApprovedState): ReviewFacts => ({
@@ -656,10 +661,13 @@ export default async function planApproval(pi: ExtensionAPI) {
         const text = part.text.replace(/^wrote (.+\.diff): (\d+ commit\(s\), \d+ bytes)$/m, (line, file, stats) => {
           const diff = repoRelativePath(ctx.cwd, file);
           if (!diff) return line;
-          // Before the last task is recorded the review is not open: give the path and track nothing.
-          if (!state.review) return `wrote ${diff}: ${stats}\nUse \`read\` with the repo-relative path \`${diff}\`.`;
+          // The last task's result opens the review, but only when the guard saw it and the suite passed then.
+          // Once every task is recorded the package opens it too; otherwise save_review would ask for a package
+          // that is never recorded. Before that: give the path and track nothing.
+          const open = state.review ?? (taskLeft(ctx, state).left ? undefined : {});
+          if (!open) return `wrote ${diff}: ${stats}\nUse \`read\` with the repo-relative path \`${diff}\`.`;
           // A new package starts the read again, and counts for the commit it was built at.
-          const { read: _read, ...kept } = state.review;
+          const { read: _read, ...kept } = open;
           next = { ...state, review: { ...kept, diff, head: gitOutput(ctx.cwd, "rev-parse", "HEAD") } };
           return `wrote ${diff}: ${stats}\n${nextReviewLine(ctx, next)}`;
         });
@@ -670,8 +678,11 @@ export default async function planApproval(pi: ExtensionAPI) {
     }
     // 2026-11-28: one run of 25 saw the commit sentence, ran review-package instead, and the phase was not marked
     // done. The review command is given only once nothing is left to commit.
-    if (state.review && !state.review.saved && /\bgit\s+(?:-[cC]\s+\S+\s+)*commit\b/.test(command)) {
-      return { content: [...event.content, { type: "text", text: nextReviewLine(ctx, state) }] };
+    if (!state.review?.saved && /\bgit\s+(?:-[cC]\s+\S+\s+)*commit\b/.test(command)) {
+      const { tasks, left } = state.review ? { tasks: [], left: undefined } : taskLeft(ctx, state);
+      if (state.review || (tasks.length && !left)) {
+        return { content: [...event.content, { type: "text", text: nextReviewLine(ctx, state) }] };
+      }
     }
     // The plan path may be quoted; the scripts take it either way.
     const script = command.match(/executing-plans\/scripts\/(task-start|task-done)\s+["']?([^\s"']+)["']?\s+(\d+)\b/);
@@ -725,7 +736,8 @@ export default async function planApproval(pi: ExtensionAPI) {
     const last = event.messages.findLast((message) => message.role === "assistant");
     if (last?.role !== "assistant" || last.stopReason !== "stop") return;
     const reply = last.content.map((part) => (part.type === "text" ? part.text : "")).join("\n").toLowerCase();
-    if (!reply.includes(state.review.saved.verdict)) return;
+    // As a word: "ready" is also inside "already".
+    if (!new RegExp(`(?<![a-z])${state.review.saved.verdict}(?![a-z])`).test(reply)) return;
     pi.appendEntry<PlanState>(ENTRY, { ...state, review: { ...state.review, reported: true } });
   });
 
@@ -751,9 +763,9 @@ export default async function planApproval(pi: ExtensionAPI) {
     const plan = before.plan;
     let state: ApprovedState = before;
     // A verdict is worth something only with the diff in the request. When this compaction drops the read of
-    // it, the read no longer counts and save_review asks for it again. Stored now, before the summary names the
-    // step; a compaction that then fails costs one extra read.
-    if (state.review?.read && !state.review.saved && readDropped(event.branchEntries as BranchEntry[],
+    // it, the read no longer counts and save_review asks for it again, for a first review or a later one. Stored
+    // now, before the summary names the step; a compaction that then fails costs one extra read.
+    if (state.review?.read && readDropped(event.branchEntries as BranchEntry[],
       event.preparation.firstKeptEntryId, state.review.read.calls)) {
       const { read: _read, ...kept } = state.review;
       state = { ...state, review: kept };
