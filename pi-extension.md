@@ -481,9 +481,17 @@ tool, the diagram's fix-pass and delete-the-workspace boxes become one
 go. That is about 4,300 characters fewer in every execution request. Each part
 is left alone when its text is not found.
 
-None of this has been tried with Mellum yet. To watch for: whether the tool's
-result alone ends the turn, whether refusals cost more turns than they save,
-and whether a long finding breaks the tool call's JSON.
+In 4 full runs on 2026-11-28 Mellum called `save_review` once in each, the call
+was accepted the first time, and the turn ended with the tool's result. No run
+looked for `code-reviewer.md` (20 of 23 before) and each read the diff once. The
+review stage took 13 to 77 seconds (before: median 78, and over two minutes in
+8 of 23). One run called the tool early, with a task unrecorded; the refusal
+named the next step and cost about 10 seconds. One run rewrote the plan path in
+the given `review-package` command and failed twice; a failed package gets no
+step line. Three of the four reviews had no findings, and one said `ready` over
+a template that showed "Closed" twice. Not yet seen with Mellum: a cut-off
+read, a read dropped by a compaction, an interrupted review turn, and a verdict
+other than `ready`.
 
 ### Verification
 
